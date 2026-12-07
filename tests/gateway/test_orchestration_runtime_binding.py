@@ -89,6 +89,7 @@ def test_dispatcher_does_not_bind_disabled_worker_profile():
     )
     assert repository.lookups == ["m2d-gateway-managed"]
     assert not hasattr(authority, "orchestration_dispatcher")
+    assert authority.orchestration_cancellation.repository is repository
 
 
 def test_dispatcher_uses_latest_profile_version_and_fails_closed_when_latest_disabled():
@@ -121,6 +122,7 @@ def test_dispatcher_does_not_bind_without_registered_profile():
     )
     assert repository.lookups == ["m2d-gateway-managed"]
     assert not hasattr(authority, "orchestration_dispatcher")
+    assert authority.orchestration_cancellation.repository is repository
 
 
 def test_dispatcher_requires_explicit_startup_enablement(monkeypatch):

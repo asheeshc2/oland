@@ -84,6 +84,16 @@ def _bind_profile_orchestration_dispatcher(authority, *, profile_name):
     repository = getattr(authority.persistence, "orchestration", None)
     if repository is None:
         return None
+
+    # Cancellation is a control operation, not worker dispatch. Bind it even when
+    # the worker profile is disabled so an already-running task can still be stopped.
+    from gateway.session_orchestration_cancellation import (
+        GatewayOrchestrationCancellation,
+    )
+
+    cancellation = GatewayOrchestrationCancellation(authority, repository)
+    authority.orchestration_cancellation = cancellation
+
     from agent.orchestration.contracts import WorkerProfileState
 
     worker_profile_id = "m2d-gateway-managed"

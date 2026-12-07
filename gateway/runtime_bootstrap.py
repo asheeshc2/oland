@@ -11,6 +11,8 @@ _PURPOSE_CAPABILITIES = {
                               'session:control', 'session:approve', 'session:respond'}),
     # Internal M2-D dispatch: one existing-session submission, never an interactive viewer.
     'orchestration-dispatch': frozenset({'session:submit'}),
+    # Internal M2-E cancellation: exact-session control only, never an interactive grant.
+    'orchestration-cancel': frozenset({'session:submit', 'session:control'}),
     'native-http': frozenset({'http:owner'}),
     # Same-user host operation, not permission to read or mutate another profile.
     'native-profile-create': frozenset({'profiles:create'}),

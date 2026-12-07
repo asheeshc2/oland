@@ -31,6 +31,13 @@ from .contracts import (
     derive_user_status,
 )
 from .projection import NativeObservation, project_execution_state
+from .cancellation import (
+    CancellationCoordinator,
+    CancellationResult,
+    CancellationState,
+    GatewayCancellationPort,
+    NativeCancellationSnapshot,
+)
 from .retry_policy import (
     RetryAssessment,
     RetryFailureClass,
@@ -55,6 +62,9 @@ __all__ = [
     "AcceptanceState",
     "ApprovalGrant",
     "ApprovalState",
+    "CancellationCoordinator",
+    "CancellationResult",
+    "CancellationState",
     "DependencyCondition",
     "DependencyPolicy",
     "DispatchConflict",
@@ -64,10 +74,12 @@ __all__ = [
     "ExecutionState",
     "ExistingAdmissionInput",
     "GatewayAdmissionReceipt",
+    "GatewayCancellationPort",
     "GatewayManagedWorkerAdapter",
     "GatewayWorkerBinding",
     "IdempotencyDecision",
     "NativeAdmissionInputResolver",
+    "NativeCancellationSnapshot",
     "NativeObservation",
     "NativeOwnerType",
     "NativeTaskRef",
