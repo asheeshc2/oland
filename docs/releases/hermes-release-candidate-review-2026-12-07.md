@@ -55,14 +55,14 @@ Review result: **semantic safety review PASS** for the inspected implementation 
 | Rollback-copy rehearsal | PASS | Independent restore copy passed integrity checks |
 | Startup dispatch safety | PASS | Active Gateway has no `HERMES_M2D_DISPATCH_ENABLED`; fail-closed default is off |
 | Automatic dispatch/retry/replay | PASS | No automatic scheduler loop; retry/replay disabled |
-| Model fallback policy | OPEN | No fallback provider is configured; operator must confirm intentional single-route operation or approve a separate change |
-| Formal worker-produced Phase 2B report | OPEN | Independent semantic review is complete; formal worker report/sign-off has not been produced in this session |
+| Model fallback policy | PASS | Intentional single-provider Codex route; no automatic fallback or silent provider/model switch. Local Qwen/Ollama is a separately selected route only |
+| Independent Phase 2B semantic/security review | PASS | Formal independent reviewer report recorded in `docs/releases/phase2b-independent-acceptance-review-2026-12-07.md`; worker-authored report remains absent and task administration remains pending |
 | Production rollout approval | NOT GRANTED | No live dispatch, live DB migration, service restart, or production config change authorized |
 
 ## Release decision
 
 **Development release candidate evidence is ready; production readiness remains BLOCKED.**
 
-The code/test candidate can be retained as a versioned development RC after this report is committed and tagged. It must not be described as production-ready until the two OPEN items above are resolved and a separate production rollout approval is given.
+The intentional single-provider routing decision and independent Phase 2B semantic/security review are now recorded. The worker-authored task report remains absent after two interrupted runs; the Kanban task is not administratively closed. Production readiness still requires a separate rollout review and explicit production approval.
 
 No production Gateway action, scheduler dispatch, live database migration, service restart, or production configuration change was performed in this review. Automatic retry/replay remains disabled.
