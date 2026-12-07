@@ -11,7 +11,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent import route_verdicts as evidence
+from agent import voice_turn_route
 from run_agent import AIAgent
+from tests.agent.test_route_rejection_evidence import (
+    assert_no_swallowed_observer_errors,
+    observe,
+)
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text, write_hermes_home
 
 
@@ -148,3 +154,119 @@ def test_mid_voice_turn_reports_the_sessions_own_route(tmp_path, monkeypatch, se
         finally:
             end_voice_turn_route(agent)
         assert _session_info(agent, {})["reasoning_effort"] == "low"
+
+
+@pytest.fixture
+def cleanup_case(tmp_path, monkeypatch):
+    with FakeLLMServer([]) as main, FakeLLMServer([]) as voice:
+        home = write_hermes_home(tmp_path / ".hermes", main.base_url, extra_config=(
+            "auxiliary:\n  voice_chat:\n    provider: custom\n"
+            f"    base_url: {voice.base_url}\n    model: voice-model\n    api_key: sk-fake-voice\n"
+        ))
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        agent = _agent(home, main.base_url)
+        reasoning = {"enabled": True, "effort": "low"}
+        agent.reasoning_config = dict(reasoning)
+        assert len(observe(agent)) == 1  # A coherent real route, not an always-empty observer.
+        try:
+            yield SimpleNamespace(agent=agent, main=main, voice=voice, reasoning=reasoning)
+        finally:
+            agent.client.close()
+
+
+def _start_cleanup_voice_turn(case):
+    case.agent._voice_turn_pending = True
+    voice_turn_route.begin_voice_turn_route(case.agent, [{"role": "user", "content": "hi"}], "system")
+    assert case.agent.model == "voice-model"
+    assert "snapshot" in case.agent._voice_route_state
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_reasoning_only_cleanup_preserves_evidence_blocking_and_is_idempotent(cleanup_case, blocked):
+    case, agent = cleanup_case, cleanup_case.agent
+    agent._voice_route_state = {"reasoning_config": dict(case.reasoning)}
+    agent.reasoning_config = {"enabled": False}
+    if blocked:
+        with evidence.runtime_evidence_transition(agent):
+            pass
+        assert observe(agent) == ()
+    voice_turn_route.end_voice_turn_route(agent)
+    assert agent.reasoning_config == case.reasoning
+    assert agent._voice_route_state is None
+    assert agent._turn_route_task == ""
+    assert agent.model == "fake-model"
+    records = observe(agent)
+    assert bool(records) is (not blocked)
+    voice_turn_route.end_voice_turn_route(agent)
+    assert evidence.get_runtime_rejection_evidence(agent) == records
+    assert bool(observe(agent)) is (not blocked)
+    agent.reset_session_state()
+    assert len(observe(agent)) == 1
+
+
+@pytest.mark.parametrize("previously_blocked", [False, True])
+def test_successful_voice_cleanup_reestablishes_the_restored_route(cleanup_case, previously_blocked):
+    case, agent = cleanup_case, cleanup_case.agent
+    _start_cleanup_voice_turn(case)
+    snapshot = agent._voice_route_state["snapshot"]
+    if previously_blocked:
+        with evidence.runtime_evidence_transition(agent):
+            pass
+    voice_turn_route.end_voice_turn_route(agent)
+    assert (agent.provider, agent.requested_provider, agent.model, agent.base_url, agent.api_mode) == tuple(
+        snapshot[name] for name in ("provider", "requested_provider", "model", "base_url", "api_mode"))
+    assert str(agent.client.base_url).rstrip("/") == case.main.base_url.rstrip("/")
+    assert agent.reasoning_config == case.reasoning
+    assert agent._fallback_activated is False
+    assert agent._voice_route_state is None and agent._turn_route_task == ""
+    # A standalone successful establishment may heal an old block under the existing API.
+    restored, = observe(agent)
+    assert restored.submitted_model == snapshot["model"]
+    voice_turn_route.end_voice_turn_route(agent)
+    assert evidence.get_runtime_rejection_evidence(agent) == (restored,)
+    assert case.main.main_requests() == case.voice.main_requests() == []
+
+
+@pytest.mark.parametrize("failure", ["reinstall", "reasoning_floor"])
+def test_failed_voice_cleanup_preserves_warning_fallback_and_blocking(cleanup_case, monkeypatch, caplog, failure):
+    from agent import auxiliary_reasoning_floor
+
+    case, agent = cleanup_case, cleanup_case.agent
+    _start_cleanup_voice_turn(case)
+    calls = []
+
+    def fail(*args):
+        calls.append(failure)
+        raise RuntimeError("controlled voice restoration failure")
+
+    if failure == "reinstall":
+        monkeypatch.setattr(voice_turn_route, "_reinstall", fail)
+    else:
+        agent._reasoning_floor_required = True
+        monkeypatch.setattr(auxiliary_reasoning_floor, "remember_reasoning_floor", fail)
+    voice_turn_route.end_voice_turn_route(agent)
+    assert calls == [failure]
+    assert "Voice turn route restore failed; the next turn re-resolves the main runtime" in caplog.text
+    assert agent._fallback_activated is True
+    assert agent.reasoning_config == case.reasoning
+    assert agent._voice_route_state is None and agent._turn_route_task == ""
+    assert observe(agent) == ()
+    voice_turn_route.end_voice_turn_route(agent)
+    assert calls == [failure] and agent._fallback_activated is True
+    assert observe(agent) == ()
+    agent.reset_session_state()
+    assert len(observe(agent)) == 1
+
+
+def test_successful_voice_cleanup_cannot_heal_an_enclosing_transition_failure(cleanup_case):
+    case, agent = cleanup_case, cleanup_case.agent
+    _start_cleanup_voice_turn(case)
+    with evidence.runtime_evidence_transition(agent) as outer:
+        evidence.fail_runtime_evidence_transition(agent)
+        voice_turn_route.end_voice_turn_route(agent)
+        assert agent.model == "fake-model"
+        assert observe(agent) == ()
+        outer.complete()
+    assert observe(agent) == ()
+    agent.reset_session_state()
+    assert len(observe(agent)) == 1

@@ -29,6 +29,9 @@ from rich.panel import Panel
 from hermes_constants import display_hermes_home
 from session_rules.session_ids import new_session_id as mint_session_id
 from agent.i18n import t
+from agent.route_verdicts import (
+    fail_runtime_evidence_transition, runtime_evidence_failure_guard, runtime_evidence_transition,
+)
 from agent.message_metadata import message_identity
 from agent.turn_context import extract_api_content_sidecar
 from hermes_cli.cli_agent_setup_mixin import _gateway_open, _retire_agent
@@ -652,12 +655,7 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         if not target:
             _cp(f"  {_t('resume.usage')}")
             if self._show_recent_sessions(reason="resume"):
-                # Arm a one-shot bare-number selection; must be the same list the table showed
-                # and the numbered branch resolves (all use _list_recent_sessions(limit=10)).
-                # Arm a one-shot pending-resume selection so the user can type just the number (`3`) on the
-                # next line instead of having to retype `/resume 3`. The list here must match the one shown
-                # by _show_recent_sessions and used for index resolution below — all three go through
-                # _list_recent_sessions(limit=10). See #34584.
+                # Keep the numbered selection aligned with the displayed table and resolver.
                 self._pending_resume_sessions = self._list_recent_sessions(limit=10)
                 return
             return _cp(f"  {_t('resume.tip_find_sessions')}")
@@ -679,44 +677,44 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         # One session.resume, before anything changes: it subscribes the target and names its receipt
         # owner; a target the gateway refuses this viewer stops the switch, so the current session is
         # neither ended nor swapped for one whose next prompt would be refused.
-        read_id, (target_id, refusal) = target_id, _gateway_open(self._session_db, target_id)
-        if refusal:
-            return _cp(f"  {_gt('resume.switch_failed')} {target_id} ({refusal})")
-        if target_id == self.session_id:
-            return _cp(f"  {_t('resume.already_on')}")
-        old_session_id = self.session_id
-        _end_current_session(self, "resumed_other")
-        self.session_id, self._resumed, self._pending_title = target_id, True, None
-        _sync_process_session_id(target_id)
-        # One lineage SELECT, two projections: model_history is alternation-repaired for live
-        # replay (heals a durable user;user once); display_history is verbatim (as startup --resume).
-        model_history, display_history = self._session_db.get_resume_conversations(read_id)
-        self.conversation_history = _without_session_meta(model_history)
-        self._resume_display_history = _without_session_meta(display_history)
-        with suppress(Exception):  # re-open the target session so it's not marked as ended
-            self._session_db.reopen_session(target_id)
-        _sync_agent_to_session(self, target_id, parent_session_id=old_session_id, reason="resume")
-        title_part = f" \"{session_meta['title']}\"" if session_meta.get("title") else ""
-        from agent.context_compressor import is_user_originated_turn
-        # Count only user-originated turns: legacy compaction handoffs are durable role=user rows
-        # without display_kind.
-        msg_count = len([m for m in self._resume_display_history if is_user_originated_turn(m)])
-        if self.conversation_history:
-            _cp("  " + _tn("resume.resumed", msg_count, session_id=target_id, title=title_part,
-                           total=len(self.conversation_history)))
-            self._display_resumed_history()
-        else:
-            _cp(f"  {_t('resume.resumed_empty', session_id=target_id, title=title_part)}")
-        # Same contract as startup --resume: retarget the tool cwd, restore the persisted YOLO
-        # bypass (approval session key changed) and the model/provider (else config default).
-        # Retarget the process + tool cwd to where the session was started, so a mid-chat /resume (and
-        # /sessions <id>, which delegates here) lands in the same directory as a startup `hermes
-        # -c`/`--resume`. The startup resume paths already call this; without it, the terminal/code-exec
-        # tools and relative-path resolution keep operating in the wrong repo. Idempotent and a no-op when
-        # the session recorded no cwd. See #38562.
-        self._restore_session_cwd(session_meta)
-        self._restore_session_yolo(session_meta)
-        self._restore_session_model(session_meta)
+        evidence_owner = self.agent
+        with runtime_evidence_transition(evidence_owner) as transition:
+            read_id, (target_id, refusal) = target_id, _gateway_open(self._session_db, target_id)
+            if refusal:
+                transition.complete(reestablished=False)
+                return _cp(f"  {_gt('resume.switch_failed')} {target_id} ({refusal})")
+            if target_id == self.session_id:
+                transition.complete(reestablished=False)
+                return _cp(f"  {_t('resume.already_on')}")
+            old_session_id = self.session_id
+            _end_current_session(self, "resumed_other")
+            self.session_id, self._resumed, self._pending_title = target_id, True, None
+            _sync_process_session_id(target_id)
+            # One lineage SELECT, two projections: model_history is alternation-repaired for live
+            # replay (heals a durable user;user once); display_history is verbatim (as startup --resume).
+            model_history, display_history = self._session_db.get_resume_conversations(read_id)
+            self.conversation_history = _without_session_meta(model_history)
+            self._resume_display_history = _without_session_meta(display_history)
+            # Reopen the target session while retaining any failure on the outer transition.
+            with suppress(Exception), runtime_evidence_failure_guard(evidence_owner):
+                self._session_db.reopen_session(target_id)
+            _sync_agent_to_session(self, target_id, parent_session_id=old_session_id, reason="resume")
+            title_part = f" \"{session_meta['title']}\"" if session_meta.get("title") else ""
+            from agent.context_compressor import is_user_originated_turn
+            # Count only user-originated turns: legacy compaction handoffs are durable role=user rows
+            # without display_kind.
+            msg_count = len([m for m in self._resume_display_history if is_user_originated_turn(m)])
+            if self.conversation_history:
+                _cp("  " + _tn("resume.resumed", msg_count, session_id=target_id, title=title_part,
+                               total=len(self.conversation_history)))
+                self._display_resumed_history()
+            else:
+                _cp(f"  {_t('resume.resumed_empty', session_id=target_id, title=title_part)}")
+            # Match startup resume: restore cwd, approval identity and the stored model/provider.
+            self._restore_session_cwd(session_meta)
+            self._restore_session_yolo(session_meta)
+            self._restore_session_model(session_meta)
+            transition.complete()
 
     def _resolve_resume_target(self, target: str):
         """``(session_id, meta)`` for a numbered selection, title, or id (an empty compression-chain head
@@ -774,51 +772,51 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         _, branch_name = parse_branch_args(_command_arg(cmd_original))
         now = datetime.now()
         from tools.approval_yolo import transfer_session_yolo, with_session_yolo
-        # Create the child BEFORE ending the parent: a failed create_session or gateway branch (or its /yolo
-        # carry) must leave the session the user is still on open, not ended "branched" with no branch (#11030).
-        # The stable ``_branched_from`` marker keeps the branch visible in /resume + /sessions even after the
-        # parent is re-ended with a different end_reason; with_session_yolo keeps a live /yolo on the branch.
-        # The child sends the parent's exact system prompt: a row without one makes the branch's first turn
-        # rebuild (re-probing the workspace), losing the copied transcript's warm cache if the repo moved since.
-        try:
-            new_session_id = self._new_session_id(now, branch_of=self.session_id)  # the gateway's branch child
-            branch_title = branch_name or self._session_db.get_next_title_in_lineage(
-                self._session_db.get_session_title(self._title_session_id()) or "branch")
-            parent_session_id = self.session_id
-            parent_prompt = getattr(self.agent, "_cached_system_prompt", None)
-            if not isinstance(parent_prompt, str) or not parent_prompt:
-                with suppress(Exception):
-                    parent_prompt = (self._session_db.get_session(parent_session_id) or {}).get("system_prompt")
-            self._session_db.create_session(
-                session_id=new_session_id, source=os.environ.get("HERMES_SESSION_SOURCE", "cli"),
-                model=self.model, parent_session_id=parent_session_id, system_prompt=parent_prompt or None,
-                model_config=with_session_yolo({"max_iterations": self.max_turns, "reasoning_config":
-                                                self.reasoning_config, "_branched_from": parent_session_id}, parent_session_id))
-        except Exception as e:
-            return _cp(f"  {_gt('branch.create_failed', error=e)}")
-        _end_current_session(self, "branched")
-        # Best-effort chunked copy (a failed copy still yields a usable branch); the api_content
-        # sidecar lets the branch's first turn replay the parent's exact wire bytes (warm cache).
-        with suppress(Exception):
-            self._session_db.append_messages_batch(new_session_id, [
-                {"role": msg.get("role", "user"), "tool_name": msg.get("tool_name") or msg.get("name"),
-                 "api_content": extract_api_content_sidecar(msg),
-                 **{k: msg.get(k) for k in _BRANCH_COPY_KEYS}, **message_identity(msg, with_tool_uids=True)}
-                for msg in self.conversation_history], chunk_rows=500)
-        with suppress(Exception):
-            self._session_db.set_session_title(new_session_id, branch_title)
-        # Switch to the new session
-        transfer_session_yolo(self.session_id, new_session_id)
-        self.session_id, self.session_start, self._pending_title = new_session_id, now, None
-        self._resumed = True  # Prevents auto-title generation
-        _sync_process_session_id(new_session_id)
-        if self.agent:
-            self.agent.session_start = now
-        _sync_agent_to_session(self, new_session_id, parent_session_id=parent_session_id, reason="branch")
-        msg_count = len([m for m in self.conversation_history if m.get("role") == "user"])
-        _cp("  " + _tn("branch.branched", msg_count, title=branch_title),
-            f"  {_t('branch.original_session', session_id=parent_session_id)}",
-            f"  {_t('branch.branch_session', session_id=new_session_id)}")
+        # Create the child before ending the parent so a failed create leaves the current session open.
+        # Carry the lineage marker, approvals and exact cached prompt to preserve resume identity and cache warmth.
+        evidence_owner = self.agent
+        with runtime_evidence_transition(evidence_owner) as transition:
+            try:
+                new_session_id = self._new_session_id(now, branch_of=self.session_id)  # the gateway's branch child
+                branch_title = branch_name or self._session_db.get_next_title_in_lineage(
+                    self._session_db.get_session_title(self._title_session_id()) or "branch")
+                parent_session_id = self.session_id
+                parent_prompt = getattr(self.agent, "_cached_system_prompt", None)
+                if not isinstance(parent_prompt, str) or not parent_prompt:
+                    with suppress(Exception), runtime_evidence_failure_guard(evidence_owner):
+                        parent_prompt = (self._session_db.get_session(parent_session_id) or {}).get("system_prompt")
+                self._session_db.create_session(
+                    session_id=new_session_id, source=os.environ.get("HERMES_SESSION_SOURCE", "cli"),
+                    model=self.model, parent_session_id=parent_session_id, system_prompt=parent_prompt or None,
+                    model_config=with_session_yolo({"max_iterations": self.max_turns, "reasoning_config":
+                                                    self.reasoning_config, "_branched_from": parent_session_id}, parent_session_id))
+            except Exception as e:
+                return _cp(f"  {_gt('branch.create_failed', error=e)}")
+            _end_current_session(self, "branched")
+            # Best-effort chunked copy (a failed copy still yields a usable branch); the api_content
+            # sidecar lets the branch's first turn replay the parent's exact wire bytes (warm cache).
+            with suppress(Exception), runtime_evidence_failure_guard(evidence_owner):
+                self._session_db.append_messages_batch(new_session_id, [
+                    {"role": msg.get("role", "user"), "tool_name": msg.get("tool_name") or msg.get("name"),
+                     "api_content": extract_api_content_sidecar(msg),
+                     **{k: msg.get(k) for k in _BRANCH_COPY_KEYS}, **message_identity(msg, with_tool_uids=True)}
+                    for msg in self.conversation_history], chunk_rows=500)
+            with suppress(Exception), runtime_evidence_failure_guard(evidence_owner):
+                if self._session_db.set_session_title(new_session_id, branch_title) is False:
+                    fail_runtime_evidence_transition(evidence_owner)
+            # Switch to the new session
+            transfer_session_yolo(self.session_id, new_session_id)
+            self.session_id, self.session_start, self._pending_title = new_session_id, now, None
+            self._resumed = True  # Prevents auto-title generation
+            _sync_process_session_id(new_session_id)
+            if self.agent:
+                self.agent.session_start = now
+            _sync_agent_to_session(self, new_session_id, parent_session_id=parent_session_id, reason="branch")
+            msg_count = len([m for m in self.conversation_history if m.get("role") == "user"])
+            _cp("  " + _tn("branch.branched", msg_count, title=branch_title),
+                f"  {_t('branch.original_session', session_id=parent_session_id)}",
+                f"  {_t('branch.branch_session', session_id=new_session_id)}")
+            transition.complete()
 
     # ---- /worktree ------------------------------------------------------------------------
     def _handle_worktree_command(self, cmd_original: str) -> None:

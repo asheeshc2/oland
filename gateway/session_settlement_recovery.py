@@ -11,9 +11,17 @@ logger = logging.getLogger(__name__)
 
 def _mark_unknown(authority, row):
     # A steer it carried is never replayed: interrupted if delivered, else queued again.
+    store = authority_persistence(authority)
     transfers = _transfers(authority, authority.sessions.get(row['target_session_id']), row)
-    return authority_persistence(authority).admissions.mark_unknown(
+    result = store.admissions.mark_unknown(
         epoch=authority.epoch, admission_id=row['admission_id'], generation=row['generation'], transfers=transfers)
+    if result == "unknown":
+        from persistence.sqlite._orchestration_bridge import best_effort, observe_recovery
+        current = store.admissions.get(admission_id=row['admission_id'])
+        if current is not None:
+            best_effort("unknown execution", observe_recovery, store.orchestration, current,
+                        reason="execution_outcome_unknown")
+    return result
 
 
 def _transfers(authority, live, row):
@@ -175,9 +183,20 @@ def commit_and_publish(authority, live, ref, row, response, outcome, captured, s
         live.settling[admission_id] = row
     transfers = _transfers(authority, live, row)
     try:
+        store = authority_persistence(authority)
         settlement['settled'], settlement['response'] = finish_result(
-            authority_persistence(authority), epoch=authority.epoch, row=row, response=response, outcome=outcome,
+            store, epoch=authority.epoch, row=row, response=response, outcome=outcome,
             result=captured, prepared=prepared, transfers=transfers)
+        from persistence.sqlite._orchestration_bridge import best_effort, observe_terminal, observe_steer_terminal
+        settled_admission = store.admissions.get(admission_id=admission_id)
+        if settled_admission is not None:
+            best_effort("settlement", observe_terminal, store.orchestration, settled_admission, outcome=outcome)
+        if transfers:
+            for transferred_id in transfers:
+                transferred = store.admissions.get(admission_id=transferred_id)
+                if transferred is not None and transferred.outcome in ("steered", "interrupted"):
+                    best_effort("steer settlement", observe_steer_terminal, store.orchestration,
+                                transferred, outcome=transferred.outcome)
         with live.event_stream.lock:
             live.settling.pop(admission_id, None)
             _publish_completion(authority, live, ref, row, settlement['settled'], settlement['response'], captured)

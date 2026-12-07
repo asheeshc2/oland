@@ -377,10 +377,10 @@ def _unreadable_ownership(_db, _sid, _store=None):
     ("ownership_patch", "expected"),
     [
         # The lease found the parent already rotated and adopted the live child.
-        ({"_session_was_rotated_by_compression": lambda _db, _sid, _store=None: True, "_adopt_live_compression_child": _adopt_child},
+        ({"_compression_parent_status": lambda _db, _sid, _store=None: "rotated", "_adopt_live_compression_child": _adopt_child},
          ("skipped", "session_ownership_lost")),
         # The ownership lookup itself failed: ownership is unknown, not lost.
-        ({"_session_was_rotated_by_compression": _unreadable_ownership}, ("aborted", "session_ownership_unreadable")),
+        ({"_compression_parent_status": _unreadable_ownership}, ("aborted", "session_ownership_unreadable")),
     ],
 )
 def test_ownership_exit_records_the_session_the_attempt_ran_in(caplog, tmp_path, ownership_patch, expected):

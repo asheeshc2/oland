@@ -312,6 +312,9 @@ class ToolCallGuardrailController:
         # signature -> a mutating call succeeded since its last failure
         self._progress_since_failure: dict[ToolCallSignature, bool] = {}
         self._no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
+        # Whole-turn evidence survives context compaction; only a new user turn clears it.
+        self._turn_no_progress: dict[ToolCallSignature, int] = {}
+        self._turn_result_hashes: dict[ToolCallSignature, set[str]] = {}
         self._halt_decision: ToolGuardrailDecision | None = None
         # Identical-call streak: CONSECUTIVE identical (tool, args, result) calls; any different call or
         # result resets it, so re-reads after edits and varied polling are never flagged.
@@ -332,6 +335,19 @@ class ToolCallGuardrailController:
         self._persisted_result_paths: dict[str, str] = {}
         self._turn_web_search_count = 0
         self._turn_subagent_count = 0
+
+    def reset_read_progress_after_context_boundary(self) -> None:
+        """Forget repeat evidence whose original tool results were evicted by a committed rewrite.
+
+        Keep whole-turn no-content evidence, failure history, loop caps, persisted-result paths,
+        and any halt decision. A new turn, not a compaction, resets those protections.
+        """
+        self._no_progress.clear()
+        self._identical_streak_sig = None
+        self._identical_streak_result_hash = ""
+        self._identical_streak_count = 0
+        self._identical_streak_first_call_id = ""
+        self._call_history.clear()
 
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
@@ -365,6 +381,13 @@ class ToolCallGuardrailController:
         record = self._no_progress.get(signature) if self._is_idempotent(tool_name) else None
         if record is not None and record[1] >= self.config.no_progress_block_after:
             return self._decide("block", "idempotent_no_progress_block", tool_name, record[1], signature)
+        turn_count = self._turn_no_progress.get(signature, 0) if self._is_idempotent(tool_name) else 0
+        if turn_count >= self.config.no_progress_block_after * 4:
+            return self._decide(
+                "block", "idempotent_no_progress_block", tool_name, turn_count, signature,
+                message=(f"Blocked {tool_name}: this read returned no new content {turn_count} times "
+                         "across context compactions this turn. Stop repeating it."),
+            )
         return allow
 
     def after_call(
@@ -415,6 +438,15 @@ class ToolCallGuardrailController:
                 )
             return ToolGuardrailDecision(tool_name=tool_name, count=exact_count, signature=signature)
 
+        is_idempotent = self._is_idempotent(tool_name)
+        result_hash = _result_hash(result, tool_name) if is_idempotent else ""
+        if is_idempotent:
+            seen_results = self._turn_result_hashes.setdefault(signature, set())
+            no_new_content = result_hash in seen_results or _is_read_dedup_marker(tool_name, result)
+            if no_new_content:
+                self._turn_no_progress[signature] = self._turn_no_progress.get(signature, 0) + 1
+            seen_results.add(result_hash)
+
         self._exact_failure_counts.pop(signature, None)
         self._same_tool_failure_counts.pop(tool_name, None)
         # A successful mutation is progress for every failing signature still counted
@@ -422,11 +454,10 @@ class ToolCallGuardrailController:
         if tool_name in PROGRESS_RESET_TOOL_NAMES or file_mutation_result_landed(tool_name, result):
             self._progress_since_failure.update(dict.fromkeys(self._exact_failure_counts, True))
             self._same_tool_failure_counts.clear()
-        if not self._is_idempotent(tool_name):
+        if not is_idempotent:
             self._no_progress.pop(signature, None)
             return ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
-        result_hash = _result_hash(result, tool_name)
         previous = self._no_progress.get(signature)
         repeat_count = previous[1] + 1 if previous is not None and previous[0] == result_hash else 1
         self._no_progress[signature] = (result_hash, repeat_count)
@@ -626,6 +657,24 @@ def _result_hash(result: str | None, tool_name: str = "") -> str:
     if tool_name == "execute_code":
         parsed = _without_execute_code_metadata(parsed)
     return _sha256(_canonical_json(parsed))
+
+
+def _is_read_dedup_marker(tool_name: str, result: str | None) -> bool:
+    """Recognize read-tool responses that explicitly returned no file/skill content."""
+    if tool_name not in {"skill_view", "read_file"}:
+        return False
+    data = safe_json_loads(result or "")
+    if not isinstance(data, dict):
+        return False
+    return (
+        data.get("status") == "unchanged"
+        and data.get("dedup") is True
+        and data.get("content_returned") is False
+    ) or (
+        tool_name == "read_file"
+        and is_guardrail_refusal(result)
+        and "already_read" in data
+    )
 
 
 _BOOL_WORDS = {w: True for w in ("1", "true", "yes", "on", "enabled")} | {w: False for w in ("0", "false", "no", "off", "disabled")}

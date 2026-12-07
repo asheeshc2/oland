@@ -9,6 +9,9 @@ from contextlib import nullcontext
 
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.route_verdicts import (
+    runtime_evidence_transition, runtime_session_mutation,
+)
 from agent.context_compressor import (
     COMPRESSED_SUMMARY_METADATA_KEY, _DB_PERSISTED_MARKER, ContextCompressor, _newest_checkpoint_carrier,
     _strip_persistence_markers, drop_shadowed_checkpoints,
@@ -23,6 +26,7 @@ from agent.message_metadata import (
 )
 from session_rules.turns import message_uid_or_none, _durable_content, _is_ephemeral_scaffolding
 from agent.transcript_repair import sync_flushed_message_markers
+from persistence import CompressionClosed
 from persistence.conversation.messages import NewMessage, RowDisposition
 from session_rules.turns import _EPHEMERAL_SCAFFOLDING_FLAGS, _IMAGE_PART_TYPES
 
@@ -380,25 +384,30 @@ def _db_flush_write(agent, batch_rows: list[dict[str, Any]], batch_msgs: list[di
 def _db_flush_adopt_compression_tip(agent) -> bool:
     """Adopt the live continuation of a compression-closed session. Same-id tip = no continuation; a tip
     whose row is missing or already ended is not adopted either."""
-    from agent.agent_init_session import agent_interface
-    old_id, store = agent.session_id, agent_interface(agent)
-    try:
-        tip = store.lineage.tip(old_id) if store is not None else agent._session_db.get_compression_tip(old_id)
-    except Exception as tip_exc:
-        logger.warning("compression tip lookup failed for %s: %s", old_id, tip_exc)
-        return False
-    if not tip or tip == old_id:
-        return False
-    try:
-        tip_row = store.sessions.get(tip) if store is not None else agent._session_db.get_session(tip)
-    except Exception:
-        tip_row = None
-    if tip_row is None or (tip_row.ended_at if store is not None else tip_row.get("ended_at")) is not None:
-        return False
-    logger.warning("Adopted live compression tip %s for closed session %s; retrying flush once", tip, old_id)
-    agent.session_id, agent._flushed_db_message_ids, agent._last_flushed_db_idx = tip, set(), 0
-    agent._compression_adoption_failed = False
-    return True
+    # A closed-parent adoption is uncertain before even the first lineage read.
+    with runtime_evidence_transition(agent) as transition:
+        from agent.agent_init_session import agent_interface
+        old_id, store = agent.session_id, agent_interface(agent)
+        try:
+            tip = store.lineage.tip(old_id) if store is not None else agent._session_db.get_compression_tip(old_id)
+        except Exception as tip_exc:
+            logger.warning("compression tip lookup failed for %s: %s", old_id, tip_exc)
+            return False
+        if not tip or tip == old_id:
+            return False
+        try:
+            tip_row = store.sessions.get(tip) if store is not None else agent._session_db.get_session(tip)
+        except Exception:
+            tip_row = None
+        if tip_row is None or (tip_row.ended_at if store is not None else tip_row.get("ended_at")) is not None:
+            return False
+        logger.warning("Adopted live compression tip %s for closed session %s; retrying flush once", tip, old_id)
+        with runtime_session_mutation(agent):
+            agent.session_id, agent._flushed_db_message_ids, agent._last_flushed_db_idx = tip, set(), 0
+        agent._compression_adoption_failed = False
+        # Ownership reconciliation must not heal an earlier failed transition.
+        transition.complete(True, reestablished=False)
+        return True
 
 
 def _db_flush_session_row_gone(agent, session_id: Optional[str]) -> bool:
@@ -586,11 +595,18 @@ class SessionPersistenceMixin:
             self._db_flush_scan_prefix = messages[:]
             return True
         except Exception as e:
-            retry = _db_flush_failed(self, e, batch_rows, _adoption_budget, messages)
-            if retry is None:
-                return False
-            # After a heal the pending replay re-sends the history prefix instead of stamping it durable.
-            return self._flush_messages_to_session_db_unlocked(messages, conversation_history, _adoption_budget=0)
+            # Adoption is not settled until its pending transcript is flushed to the child.
+            # Keep one root around the helper's nested transition and the entire retry.
+            recovery = isinstance(e, CompressionClosed) and _adoption_budget > 0
+            with runtime_evidence_transition(self) if recovery else nullcontext() as transition:
+                retry = _db_flush_failed(self, e, batch_rows, _adoption_budget, messages)
+                if retry is None:
+                    return False
+                # After a heal the pending replay re-sends the history prefix instead of stamping it durable.
+                result = self._flush_messages_to_session_db_unlocked(messages, conversation_history, _adoption_budget=0)
+                if transition is not None:
+                    transition.complete(result is not False, reestablished=False)
+                return result
 
     def _get_messages_up_to_last_assistant(self, messages: list[dict]) -> list[dict]:
         """Messages before the last assistant turn (rollback point for a malformed final answer); all if none."""

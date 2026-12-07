@@ -6,6 +6,7 @@ resolution; only child construction/run are stubbed where a test reads what they
 
 import json
 import types
+from unittest.mock import Mock
 
 import hermes_yaml as yaml
 import pytest
@@ -105,6 +106,48 @@ def _parent(session_id="root"):
     return types.SimpleNamespace(session_id=session_id, model="parent-model", provider="openrouter",
                                  tool_progress_callback=None, _delegate_spinner=None, request_overrides={},
                                  _safe_print=lambda line: None)
+
+
+@pytest.mark.parametrize(("backend", "parameters", "model"), [
+    (None, {}, "pinned-model"),
+    ("default", {}, "pinned-model"),
+    ("probe-options", {"option": "fast"}, "fast-model"),
+])
+def test_verification_is_core_owned_and_preserves_backend_routing(tmp_path, monkeypatch, backend, parameters, model):
+    from agent.delegation_registry import get_active_provider
+    from tools.delegate_tool_config import _load_config
+    from tools.delegate_tool_routes import resolve_task_routes
+
+    delegation = {"model": "pinned-model", "base_url": "http://127.0.0.1:9/v1", "api_key": "k",
+                  "backends": {"probe-options": {"options": OPTIONS}}}
+    if backend is not None:
+        delegation["backend"] = backend
+    _, manager = _home(tmp_path, monkeypatch, delegation)
+    try:
+        config = _load_config()
+        provider = get_active_provider(config)
+        route_task = Mock(wraps=provider.route_task)
+        monkeypatch.setattr(provider, "route_task", route_task)
+        task = {"goal": "Create result.txt", "context": "Write the deliverable in the child workspace", **parameters}
+        verification = {"expected_files": ["result.txt"], "checks": []}
+        verified_task = {**task, "verification": verification}
+
+        routes, error = resolve_task_routes([task, verified_task], config, _parent())
+
+        assert error is None
+        plain, verified = routes
+        assert plain.error is None and verified.error is None
+        assert verified.backend == plain.backend == (backend or "default")
+        assert verified.creds == plain.creds
+        assert verified.creds["model"] == model
+        assert verified.request == plain.request == parameters
+        assert verified.report() == plain.report()
+        assert route_task.call_count == 2
+        for index, call in enumerate(route_task.call_args_list):
+            assert call.args == ({**task, "index": index}, config)
+        assert verified_task["verification"] == verification
+    finally:
+        manager.unload()
 
 
 def test_selected_plugin_backend_extends_schema_and_routes_each_task(tmp_path, monkeypatch, recorded):

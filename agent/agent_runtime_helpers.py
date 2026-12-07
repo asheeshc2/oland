@@ -15,6 +15,15 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from agent.route_verdicts import (
+    runtime_evidence_failure_guard,
+    observe_runtime_transition,
+    runtime_evidence_transition,
+    fail_runtime_evidence_transition,
+    ROUTE_VERDICT_FIELDS,
+    reset_route_verdicts,
+    reset_route_verdicts_if_moved,
+)
 from hermes_cli.timeouts import get_provider_request_timeout
 from agent.message_sanitization import _FULL_ARGS_LOG_BOUND, coerce_tool_name
 from session_rules.turns import coalesce_tool_call_id, tool_call_id_variants, tool_result_id_variants
@@ -22,7 +31,6 @@ from agent.cache_bounds import publish_lru
 from agent.agent_init_session import agent_interface
 from agent.prompt_builder import steer_user_row
 from agent.tool_dispatch_helpers import _trajectory_normalize_msg, make_tool_result_message
-from agent.route_verdicts import ROUTE_VERDICT_FIELDS, reset_route_verdicts, reset_route_verdicts_if_moved
 from agent.think_scrubber import THINK_TAG_NAMES
 from agent.trajectory import convert_scratchpad_to_think
 from agent.credential_pool import (
@@ -747,31 +755,32 @@ def try_recover_primary_transport(
         and getattr(agent, "api_mode", None) != "anthropic_messages"
     ):
         return False
-    try:
-        # Never hard-close the shared client here: stale streaming workers may still be unwinding on
-        # the old pool; _retire_shared_openai_client defers FD release to GC.
-        # Retire the existing client to release stale connections. #70773: never hard-close the shared
-        # client here — this runs on the conversation-loop thread while workers from stale-killed streaming
-        # attempts may still be unwinding their SSL BIOs on the old pool. ``_retire_shared_openai_client``
-        # shuts the sockets down (FD-safe from any thread) and defers the FD release to GC, which cannot
-        # complete until every borrowing thread has unwound.
-        if getattr(agent, "client", None) is not None:
-            with contextlib.suppress(Exception):
-                agent._retire_shared_openai_client(agent.client, reason="primary_recovery")
-        rt, prior_base_url = agent._primary_runtime, agent.base_url
-        _apply_primary_runtime_fields(agent, rt)
-        reset_route_verdicts_if_moved(agent, prior_base_url)  # a pool rotation may have moved off rt's URL
-        _rebuild_primary_client(agent, rt, reason="primary_recovery")
-        wait_time = min(3 + retry_count, 8)
-        agent._vprint(
-            f"{agent.log_prefix}🔁 Transient {error_type} on {agent.provider} — "
-            f"rebuilt client, waiting {wait_time}s before one last primary attempt.", force=True, diagnostic=True,
-        )
-        time.sleep(wait_time)
-        return True
-    except Exception as e:
-        logger.warning("Primary transport recovery failed: %s", e)
-        return False
+    with runtime_evidence_transition(agent) as transition:
+        try:
+            # Never hard-close the shared client here: stale streaming workers may still be unwinding on
+            # the old pool; _retire_shared_openai_client defers FD release to GC.
+            # Retire the existing client to release stale connections. #70773: never hard-close the shared
+            # client here — this runs on the conversation-loop thread while workers from stale-killed streaming
+            # attempts may still be unwinding their SSL BIOs on the old pool. ``_retire_shared_openai_client``
+            # shuts the sockets down (FD-safe from any thread) and defers the FD release to GC, which cannot
+            # complete until every borrowing thread has unwound.
+            if getattr(agent, "client", None) is not None:
+                with contextlib.suppress(Exception):
+                    agent._retire_shared_openai_client(agent.client, reason="primary_recovery")
+            rt, prior_base_url = agent._primary_runtime, agent.base_url
+            _apply_primary_runtime_fields(agent, rt)
+            reset_route_verdicts_if_moved(agent, prior_base_url)  # a pool rotation may have moved off rt's URL
+            _rebuild_primary_client(agent, rt, reason="primary_recovery")
+            wait_time = min(3 + retry_count, 8)
+            agent._vprint(
+                f"{agent.log_prefix}🔁 Transient {error_type} on {agent.provider} — "
+                f"rebuilt client, waiting {wait_time}s before one last primary attempt.", force=True, diagnostic=True,
+            )
+            time.sleep(wait_time)
+            return transition.result(True)
+        except Exception as e:
+            logger.warning("Primary transport recovery failed: %s", e)
+            return transition.result(False)
 
 
 def _merge_user_content(prev_content: Any, cur_content: Any) -> Any:
@@ -884,6 +893,7 @@ def _rebind_primary_credential_pool(agent, primary_provider, primary_model, matc
             # Reuse the pool the reset-aware gate already loaded (avoids a second auth.json read).
             agent._credential_pool = prefetched_pool if prefetched else load_primary_pool()
         except Exception as exc:
+            fail_runtime_evidence_transition(agent)
             logger.warning(
                 "Restore could not reload primary credential pool for %s: %s", primary_provider, exc
             )
@@ -1684,11 +1694,12 @@ def _snapshot_switch_state(agent) -> dict[str, Any]:
     return snapshot
 
 
+@observe_runtime_transition
 def _restore_switch_snapshot(agent, snapshot: dict[str, Any]) -> None:
     for name, value in snapshot.items():
         if value is _MISSING:
             continue  # attribute did not exist before the swap; don't fabricate it
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception), runtime_evidence_failure_guard(agent):
             setattr(agent, name, value)
 
 
@@ -1841,6 +1852,7 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
             from agent.custom_entry_pool import load_route_pool
             agent._credential_pool = load_route_pool(new_provider, agent.base_url)
         except Exception as _pool_exc:
+            fail_runtime_evidence_transition(agent)
             logger.warning(
                 "switch_model: credential pool reload failed for %s (%s); "
                 "continuing without pool rotation this turn", new_provider, _pool_exc,
@@ -1964,6 +1976,7 @@ def _persist_switch_billing_route(agent) -> None:
         logger.warning("Failed to persist billing route after model switch", exc_info=True)
 
 
+@observe_runtime_transition
 def switch_model(
     agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None
 ):

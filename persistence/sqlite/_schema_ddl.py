@@ -24,23 +24,34 @@ def _sql_json_extract(expression: str, path: str) -> str:
     """Build a non-throwing JSON marker lookup for a JSON TEXT column."""
 
     safe_json = (
-        f"(CASE WHEN json_valid({expression}) "
-        f"THEN {expression} ELSE json_object() END)"
+        f"(CASE WHEN json_valid({expression}) THEN {expression} ELSE json_object() END)"
     )
     return f"json_extract({safe_json}, {_sql_literal(path)})"
+
 
 # ── Session lineage predicates ({a} = sessions alias) ───────────────────────
 
 # /branch child (kept visible, never cascade-deleted): stable marker OR legacy end_reason heuristic.
-_BRANCH_CHILD_SQL = (f"{_sql_json_extract('{a}.model_config', '$._branched_from')} IS NOT NULL"
+_BRANCH_CHILD_SQL = (
+    f"{_sql_json_extract('{a}.model_config', '$._branched_from')} IS NOT NULL"
     " OR EXISTS (SELECT 1 FROM sessions p            WHERE p.id = {a}.parent_session_id"
-    "            AND p.end_reason = 'branched'            AND {a}.started_at >= p.ended_at)")
-_COMPRESSION_CHILD_SQL = ("EXISTS (SELECT 1 FROM sessions p        WHERE p.id = {a}.parent_session_id"
-    "        AND p.end_reason = 'compression')")
+    "            AND p.end_reason = 'branched'            AND {a}.started_at >= p.ended_at)"
+)
+_COMPRESSION_CHILD_SQL = (
+    "EXISTS (SELECT 1 FROM sessions p        WHERE p.id = {a}.parent_session_id"
+    "        AND p.end_reason = 'compression')"
+)
 
 # 'session_switch' creates no child row today, but pre-marker DBs hold legacy reset children whose parent
 # ended that way.  Must stay identical to the recovery fence in find_latest_gateway_session_for_peer.
-_RESET_END_REASONS = ("session_reset", "session_switch", "idle", "daily", "suspended", "resume_pending_expired")
+_RESET_END_REASONS = (
+    "session_reset",
+    "session_switch",
+    "idle",
+    "daily",
+    "suspended",
+    "resume_pending_expired",
+)
 _RESET_END_REASONS_SQL = ", ".join(f"'{reason}'" for reason in _RESET_END_REASONS)
 
 
@@ -48,21 +59,27 @@ def _legacy_reset_child_sql(alias: str, reasons_sql: str) -> str:
     """Pre-marker reset-continuation heuristic: child rides its parent's exact non-empty routing key and the
     parent ended at a reset boundary.  Shared by ``_RESET_CHILD_SQL`` and ``reopen_session()`` so the two
     cannot drift; ``reasons_sql`` is a literal or placeholder list."""
-    return (f"EXISTS (SELECT 1 FROM sessions p            WHERE p.id = {alias}.parent_session_id"
+    return (
+        f"EXISTS (SELECT 1 FROM sessions p            WHERE p.id = {alias}.parent_session_id"
         f"            AND p.end_reason IN ({reasons_sql})            AND {alias}.session_key IS NOT NULL"
-        f"            AND {alias}.session_key != ''            AND {alias}.session_key = p.session_key)")
+        f"            AND {alias}.session_key != ''            AND {alias}.session_key = p.session_key)"
+    )
 
 
 # A reset starts a separate user-visible conversation though rows keep parent_session_id for lineage.
 # Stable marker, or the same-key fallback for pre-marker rows (exact key keeps subagent children out).
-_RESET_CHILD_SQL = (f"{_sql_json_extract('{a}.model_config', '$._reset_from')} IS NOT NULL"
-    " OR " + _legacy_reset_child_sql("{a}", _RESET_END_REASONS_SQL))
+_RESET_CHILD_SQL = (
+    f"{_sql_json_extract('{a}.model_config', '$._reset_from')} IS NOT NULL"
+    " OR " + _legacy_reset_child_sql("{a}", _RESET_END_REASONS_SQL)
+)
 
 
 def _ephemeral_child_sql(alias: str = "s") -> str:
     """Subagent runs, not branch, reset, or compression children."""
-    return (f"({alias}.parent_session_id IS NOT NULL AND NOT ({_BRANCH_CHILD_SQL.format(a=alias)})"
-        f" AND NOT ({_COMPRESSION_CHILD_SQL.format(a=alias)}) AND NOT ({_RESET_CHILD_SQL.format(a=alias)}))")
+    return (
+        f"({alias}.parent_session_id IS NOT NULL AND NOT ({_BRANCH_CHILD_SQL.format(a=alias)})"
+        f" AND NOT ({_COMPRESSION_CHILD_SQL.format(a=alias)}) AND NOT ({_RESET_CHILD_SQL.format(a=alias)}))"
+    )
 
 
 # v32 (#140315): no data migration. #106742 added runtime_epoch, session_admissions, worker_executions,
@@ -71,7 +88,9 @@ def _ephemeral_child_sql(alias: str = "s") -> str:
 # executescript(SCHEMA_SQL) + _reconcile_columns() every writable open already runs (additive,
 # idempotent). The bump only records that the declared shape changed; a new table or column needs no bump.
 # v33: data-only — re-tag delegate subagent rows that lost ``_delegate_from`` (see _run_data_migrations).
-SCHEMA_VERSION = 33
+# v34: declarative cross-channel orchestration ledger tables; no legacy rows are rewritten.
+# v35: versioned orchestration policy, approval grants, and fair-scheduling state.
+SCHEMA_VERSION = 35
 
 # FTS storage-layout version, tracked INDEPENDENTLY of SCHEMA_VERSION in the
 # state_meta key ``fts_storage_version``. The main schema version advances
@@ -110,10 +129,17 @@ _FTS_NEW_INDEXED_CONTENT_SQL = _fts_indexed_content_sql("new")
 _FTS_OLD_INDEXED_CONTENT_SQL = _fts_indexed_content_sql("old")
 
 
-_FTS_TRIGGERS = ("messages_fts_insert", "messages_fts_delete", "messages_fts_update",
-                 "messages_fts_trigram_insert", "messages_fts_trigram_delete", "messages_fts_trigram_update")
+_FTS_TRIGGERS = (
+    "messages_fts_insert",
+    "messages_fts_delete",
+    "messages_fts_update",
+    "messages_fts_trigram_insert",
+    "messages_fts_trigram_delete",
+    "messages_fts_trigram_update",
+)
 
-SCHEMA_SQL = """
+SCHEMA_SQL = (
+    """
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER NOT NULL
 );
@@ -280,7 +306,9 @@ CREATE INDEX IF NOT EXISTS session_admissions_pending
 -- index, so it beats the UNIQUE autoindex's bare principal_id prefix even without ANALYZE stats.
 -- The WHERE is built from CRON_PRINCIPAL_ID, the literal the run queries inline, so they cannot drift.
 CREATE INDEX IF NOT EXISTS idx_session_admissions_cron_request
-    ON session_admissions(principal_id, request_id, target_session_id) WHERE principal_id = '""" + CRON_PRINCIPAL_ID + """';
+    ON session_admissions(principal_id, request_id, target_session_id) WHERE principal_id = '"""
+    + CRON_PRINCIPAL_ID
+    + """';
 CREATE TABLE IF NOT EXISTS worker_executions (
     execution_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
@@ -302,6 +330,311 @@ CREATE TABLE IF NOT EXISTS worker_receipts (
     result_json TEXT NOT NULL,
     PRIMARY KEY (execution_id, sequence)
 );
+
+-- Cross-channel task orchestration is a correlation ledger, not a second execution engine.
+-- Native owners (turns, admissions, workers, delegations and API runs) remain authoritative.
+-- The task row stores intent and independent lifecycle axes; user-facing aggregate status is derived.
+CREATE TABLE IF NOT EXISTS orchestration_tasks (
+    task_id TEXT PRIMARY KEY,
+    contract_version INTEGER NOT NULL CHECK (contract_version > 0),
+    principal_id TEXT NOT NULL,
+    idempotency_scope TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    objective TEXT NOT NULL,
+    payload_fingerprint TEXT NOT NULL CHECK (length(payload_fingerprint) = 64),
+    created_at REAL NOT NULL CHECK (created_at > 0),
+    included_scope_json TEXT NOT NULL,
+    exclusions_json TEXT NOT NULL,
+    project_ref TEXT,
+    session_ref TEXT,
+    parent_task_id TEXT REFERENCES orchestration_tasks(task_id) ON DELETE RESTRICT,
+    privacy_class TEXT NOT NULL CHECK (privacy_class IN ('public','internal','confidential','restricted')),
+    risk_class TEXT NOT NULL CHECK (risk_class IN ('low','medium','high','critical')),
+    required_capabilities_json TEXT NOT NULL,
+    acceptance_criteria_json TEXT NOT NULL,
+    requires_approval INTEGER DEFAULT 0 CHECK (requires_approval IN (0,1) OR requires_approval IS NULL),
+    execution_state TEXT NOT NULL CHECK (execution_state IN ('created','planned','ready','dispatched','running','execution_succeeded','blocked','failed','cancel_requested','cancelled','outcome_unknown','rejected')),
+    approval_state TEXT NOT NULL CHECK (approval_state IN ('not_required','pending','approved','denied','expired')),
+    verification_state TEXT NOT NULL CHECK (verification_state IN ('not_started','pending','partial','passed','failed','unavailable')),
+    acceptance_state TEXT NOT NULL CHECK (acceptance_state IN ('not_ready','pending','accepted','rejected')),
+    updated_at REAL NOT NULL CHECK (updated_at > 0),
+    UNIQUE (principal_id, idempotency_scope, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_orchestration_tasks_parent
+    ON orchestration_tasks(parent_task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_orchestration_tasks_principal_created
+    ON orchestration_tasks(principal_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_orchestration_tasks_execution
+    ON orchestration_tasks(execution_state, updated_at DESC);
+CREATE TRIGGER IF NOT EXISTS orchestration_task_intent_immutable
+    BEFORE UPDATE OF task_id,contract_version,principal_id,idempotency_scope,idempotency_key,objective,
+        payload_fingerprint,created_at,included_scope_json,exclusions_json,project_ref,session_ref,
+        parent_task_id,privacy_class,risk_class,required_capabilities_json,acceptance_criteria_json,
+        requires_approval
+    ON orchestration_tasks BEGIN
+        SELECT RAISE(ABORT, 'orchestration task intent is immutable');
+    END;
+
+CREATE TABLE IF NOT EXISTS orchestration_dependencies (
+    task_id TEXT NOT NULL REFERENCES orchestration_tasks(task_id) ON DELETE RESTRICT,
+    depends_on_task_id TEXT NOT NULL REFERENCES orchestration_tasks(task_id) ON DELETE RESTRICT,
+    condition TEXT NOT NULL CHECK (condition IN ('execution_succeeded','verified','accepted')),
+    policy TEXT NOT NULL CHECK (policy IN ('required','optional')),
+    created_by TEXT NOT NULL,
+    created_at REAL NOT NULL CHECK (created_at > 0),
+    override_ref TEXT,
+    PRIMARY KEY (task_id, depends_on_task_id),
+    CHECK (task_id <> depends_on_task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_orchestration_dependencies_parent
+    ON orchestration_dependencies(depends_on_task_id, task_id);
+CREATE TRIGGER IF NOT EXISTS orchestration_dependencies_no_update
+    BEFORE UPDATE ON orchestration_dependencies BEGIN
+        SELECT RAISE(ABORT, 'orchestration dependencies are immutable');
+    END;
+CREATE TRIGGER IF NOT EXISTS orchestration_dependencies_no_delete
+    BEFORE DELETE ON orchestration_dependencies BEGIN
+        SELECT RAISE(ABORT, 'orchestration dependencies are immutable');
+    END;
+
+CREATE TABLE IF NOT EXISTS orchestration_queue (
+    task_id TEXT NOT NULL UNIQUE REFERENCES orchestration_tasks(task_id) ON DELETE RESTRICT,
+    priority TEXT NOT NULL CHECK (priority IN ('critical','high','normal','low')),
+    deadline REAL,
+    enqueued_at REAL NOT NULL CHECK (enqueued_at > 0),
+    enqueue_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    queue_state TEXT NOT NULL DEFAULT 'queued' CHECK (queue_state IN ('queued','claimed','reconciliation_required','settled','blocked')),
+    active_claim_id TEXT,
+    CHECK (deadline IS NULL OR deadline > 0)
+);
+CREATE INDEX IF NOT EXISTS idx_orchestration_queue_order
+    ON orchestration_queue(queue_state, priority, deadline, enqueued_at, enqueue_seq);
+CREATE TABLE IF NOT EXISTS orchestration_scheduler_claims (
+    claim_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES orchestration_tasks(task_id) ON DELETE RESTRICT,
+    scheduler_epoch TEXT NOT NULL,
+    worker_profile_id TEXT NOT NULL,
+    profile_version INTEGER NOT NULL DEFAULT 1 CHECK (profile_version > 0),
+    claimed_at REAL NOT NULL CHECK (claimed_at > 0),
+    lease_expires_at REAL NOT NULL CHECK (lease_expires_at > claimed_at),
+    attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+    idempotency_token TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('active','expired','released','settled','reconciliation_required')),
+    updated_at REAL NOT NULL CHECK (updated_at > 0)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orchestration_claims_one_active
+    ON orchestration_scheduler_claims(task_id) WHERE state IN ('active','reconciliation_required');
+CREATE INDEX IF NOT EXISTS idx_orchestration_claims_lease
+    ON orchestration_scheduler_claims(state, lease_expires_at);
+
+CREATE TABLE IF NOT EXISTS orchestration_dispatch_intents (
+    claim_id TEXT PRIMARY KEY REFERENCES orchestration_scheduler_claims(claim_id) ON DELETE RESTRICT,
+    task_id TEXT NOT NULL REFERENCES orchestration_tasks(task_id) ON DELETE RESTRICT,
+    scheduler_epoch TEXT NOT NULL,
+    dispatch_request_id TEXT NOT NULL UNIQUE,
+    payload_fingerprint TEXT NOT NULL CHECK (length(payload_fingerprint) = 64),
+    created_at REAL NOT NULL CHECK (created_at > 0)
+);
+CREATE INDEX IF NOT EXISTS idx_orchestration_dispatch_intents_task
+    ON orchestration_dispatch_intents(task_id, created_at);
+CREATE TRIGGER IF NOT EXISTS orchestration_dispatch_intents_no_update
+    BEFORE UPDATE ON orchestration_dispatch_intents BEGIN
+        SELECT RAISE(ABORT, 'orchestration dispatch intents are immutable');
+    END;
+CREATE TRIGGER IF NOT EXISTS orchestration_dispatch_intents_no_delete
+    BEFORE DELETE ON orchestration_dispatch_intents BEGIN
+        SELECT RAISE(ABORT, 'orchestration dispatch intents are immutable');
+    END;
+
+CREATE TABLE IF NOT EXISTS orchestration_worker_profiles (
+    profile_id TEXT PRIMARY KEY,
+    capabilities_json TEXT NOT NULL,
+    max_risk TEXT NOT NULL CHECK (max_risk IN ('low','medium','high','critical')),
+    max_privacy TEXT NOT NULL CHECK (max_privacy IN ('public','internal','confidential','restricted')),
+    max_concurrency INTEGER NOT NULL CHECK (max_concurrency BETWEEN 1 AND 1024),
+    per_principal_concurrency INTEGER NOT NULL CHECK (per_principal_concurrency BETWEEN 1 AND 1024),
+    per_project_concurrency INTEGER NOT NULL CHECK (per_project_concurrency BETWEEN 1 AND 1024),
+    state TEXT NOT NULL CHECK (state IN ('enabled','disabled')),
+    endpoint_trust TEXT NOT NULL CHECK (endpoint_trust IN ('local','trusted','untrusted')),
+    updated_at REAL NOT NULL CHECK (updated_at > 0)
+);
+CREATE TABLE IF NOT EXISTS orchestration_worker_profile_versions (
+    profile_id TEXT NOT NULL,
+    profile_version INTEGER NOT NULL CHECK (profile_version > 0),
+    capabilities_json TEXT NOT NULL,
+    max_risk TEXT NOT NULL CHECK (max_risk IN ('low','medium','high','critical')),
+    max_privacy TEXT NOT NULL CHECK (max_privacy IN ('public','internal','confidential','restricted')),
+    max_concurrency INTEGER NOT NULL CHECK (max_concurrency BETWEEN 1 AND 1024),
+    per_principal_concurrency INTEGER NOT NULL CHECK (per_principal_concurrency BETWEEN 1 AND 1024),
+    per_project_concurrency INTEGER NOT NULL CHECK (per_project_concurrency BETWEEN 1 AND 1024),
+    state TEXT NOT NULL CHECK (state IN ('enabled','disabled')),
+    endpoint_trust TEXT NOT NULL CHECK (endpoint_trust IN ('local','trusted','untrusted')),
+    profile_fingerprint TEXT NOT NULL CHECK (length(profile_fingerprint) = 64),
+    created_at REAL NOT NULL CHECK (created_at > 0),
+    PRIMARY KEY (profile_id, profile_version)
+);
+CREATE TRIGGER IF NOT EXISTS orchestration_worker_profile_versions_no_update
+    BEFORE UPDATE ON orchestration_worker_profile_versions BEGIN
+        SELECT RAISE(ABORT, 'worker profile versions are immutable');
+    END;
+CREATE TRIGGER IF NOT EXISTS orchestration_worker_profile_versions_no_delete
+    BEFORE DELETE ON orchestration_worker_profile_versions BEGIN
+        SELECT RAISE(ABORT, 'worker profile versions are immutable');
+    END;
+
+CREATE TABLE IF NOT EXISTS orchestration_policy_decisions (
+    decision_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES orchestration_tasks(task_id) ON DELETE RESTRICT,
+    worker_profile_id TEXT NOT NULL REFERENCES orchestration_worker_profiles(profile_id) ON DELETE RESTRICT,
+    allowed INTEGER NOT NULL CHECK (allowed IN (0,1)),
+    reason_codes_json TEXT NOT NULL,
+    decided_at REAL NOT NULL CHECK (decided_at > 0),
+    profile_version INTEGER NOT NULL DEFAULT 1,
+    policy_version INTEGER NOT NULL DEFAULT 1,
+    policy_fingerprint TEXT NOT NULL DEFAULT 'legacy',
+    scheduler_epoch TEXT,
+    approval_ref TEXT,
+    fairness_lane TEXT,
+    fairness_turn INTEGER,
+    quota_snapshot_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS orchestration_approval_grants (
+    approval_ref TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES orchestration_tasks(task_id) ON DELETE RESTRICT,
+    task_fingerprint TEXT NOT NULL CHECK (length(task_fingerprint) = 64),
+    principal_id TEXT NOT NULL,
+    project_ref TEXT,
+    risk_class TEXT NOT NULL CHECK (risk_class IN ('low','medium','high','critical')),
+    privacy_class TEXT NOT NULL CHECK (privacy_class IN ('public','internal','confidential','restricted')),
+    scope_fingerprint TEXT NOT NULL CHECK (length(scope_fingerprint) = 64),
+    approver_id TEXT NOT NULL,
+    authority TEXT NOT NULL,
+    approved_at REAL NOT NULL CHECK (approved_at > 0),
+    expires_at REAL NOT NULL CHECK (expires_at > approved_at)
+);
+CREATE INDEX IF NOT EXISTS idx_orchestration_approval_task_expiry
+    ON orchestration_approval_grants(task_id,expires_at);
+CREATE TABLE IF NOT EXISTS orchestration_approval_revocations (
+    approval_ref TEXT PRIMARY KEY REFERENCES orchestration_approval_grants(approval_ref) ON DELETE RESTRICT,
+    revoked_at REAL NOT NULL CHECK (revoked_at > 0),
+    revoked_by TEXT NOT NULL,
+    reason_code TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS orchestration_approval_grants_no_update
+    BEFORE UPDATE ON orchestration_approval_grants BEGIN
+        SELECT RAISE(ABORT, 'approval grants are immutable');
+    END;
+CREATE TRIGGER IF NOT EXISTS orchestration_approval_grants_no_delete
+    BEFORE DELETE ON orchestration_approval_grants BEGIN
+        SELECT RAISE(ABORT, 'approval grants are immutable');
+    END;
+CREATE TRIGGER IF NOT EXISTS orchestration_approval_revocations_no_update
+    BEFORE UPDATE ON orchestration_approval_revocations BEGIN
+        SELECT RAISE(ABORT, 'approval revocations are immutable');
+    END;
+CREATE TRIGGER IF NOT EXISTS orchestration_approval_revocations_no_delete
+    BEFORE DELETE ON orchestration_approval_revocations BEGIN
+        SELECT RAISE(ABORT, 'approval revocations are immutable');
+    END;
+CREATE TABLE IF NOT EXISTS orchestration_fairness_lanes (
+    lane_key TEXT PRIMARY KEY,
+    principal_id TEXT NOT NULL,
+    project_ref TEXT NOT NULL DEFAULT '',
+    weight INTEGER NOT NULL DEFAULT 1 CHECK (weight BETWEEN 1 AND 16),
+    deficit INTEGER NOT NULL DEFAULT 0 CHECK (deficit BETWEEN 0 AND 1024),
+    last_served_sequence INTEGER NOT NULL DEFAULT 0 CHECK (last_served_sequence >= 0),
+    updated_at REAL NOT NULL CHECK (updated_at > 0)
+);
+CREATE TABLE IF NOT EXISTS orchestration_fairness_scheduler_state (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    cursor_lane_key TEXT,
+    turn_sequence INTEGER NOT NULL DEFAULT 0 CHECK (turn_sequence >= 0),
+    updated_at REAL NOT NULL CHECK (updated_at > 0)
+);
+CREATE INDEX IF NOT EXISTS idx_orchestration_policy_task_time
+    ON orchestration_policy_decisions(task_id, decided_at);
+CREATE TRIGGER IF NOT EXISTS orchestration_policy_decisions_no_update
+    BEFORE UPDATE ON orchestration_policy_decisions BEGIN
+        SELECT RAISE(ABORT, 'policy decisions are immutable');
+    END;
+CREATE TRIGGER IF NOT EXISTS orchestration_policy_decisions_no_delete
+    BEFORE DELETE ON orchestration_policy_decisions BEGIN
+        SELECT RAISE(ABORT, 'policy decisions are immutable');
+    END;
+
+CREATE TABLE IF NOT EXISTS orchestration_native_refs (
+    ref_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES orchestration_tasks(task_id) ON DELETE RESTRICT,
+    owner_type TEXT NOT NULL CHECK (owner_type IN ('orchestrator','turn','admission','delegation','worker_execution','api_run')),
+    native_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    observed_at REAL NOT NULL CHECK (observed_at > 0),
+    parent_native_id TEXT,
+    UNIQUE (task_id, owner_type, native_id, role)
+);
+CREATE INDEX IF NOT EXISTS idx_orchestration_native_refs_native
+    ON orchestration_native_refs(owner_type, native_id);
+CREATE INDEX IF NOT EXISTS idx_orchestration_native_refs_task
+    ON orchestration_native_refs(task_id, observed_at);
+
+CREATE TABLE IF NOT EXISTS orchestration_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    task_id TEXT NOT NULL REFERENCES orchestration_tasks(task_id) ON DELETE RESTRICT,
+    event_type TEXT NOT NULL CHECK (event_type IN ('task_created','native_ref_attached','execution_state_changed','approval_state_changed','verification_state_changed','acceptance_state_changed','recovery_required')),
+    source_owner TEXT NOT NULL CHECK (source_owner IN ('orchestrator','turn','admission','delegation','worker_execution','api_run')),
+    occurred_at REAL NOT NULL CHECK (occurred_at > 0),
+    recorded_at REAL NOT NULL CHECK (recorded_at > 0),
+    native_owner_type TEXT,
+    native_id TEXT,
+    native_role TEXT,
+    native_observed_at REAL,
+    native_parent_id TEXT,
+    metadata_json TEXT NOT NULL CHECK (json_valid(metadata_json))
+);
+CREATE INDEX IF NOT EXISTS idx_orchestration_events_task_time
+    ON orchestration_events(task_id, seq);
+CREATE INDEX IF NOT EXISTS idx_orchestration_events_type_time
+    ON orchestration_events(event_type, recorded_at);
+-- The event stream is evidence/audit history. Corrections are compensating events, never row edits.
+CREATE TRIGGER IF NOT EXISTS orchestration_events_no_update
+    BEFORE UPDATE ON orchestration_events BEGIN
+        SELECT RAISE(ABORT, 'orchestration events are append-only');
+    END;
+CREATE TRIGGER IF NOT EXISTS orchestration_events_no_delete
+    BEFORE DELETE ON orchestration_events BEGIN
+        SELECT RAISE(ABORT, 'orchestration events are append-only');
+    END;
+
+CREATE TABLE IF NOT EXISTS orchestration_evidence_refs (
+    evidence_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES orchestration_tasks(task_id) ON DELETE RESTRICT,
+    kind TEXT NOT NULL,
+    uri TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    privacy_class TEXT NOT NULL CHECK (privacy_class IN ('public','internal','confidential','restricted')),
+    created_at REAL NOT NULL CHECK (created_at > 0),
+    retention_class TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_orchestration_evidence_task
+    ON orchestration_evidence_refs(task_id, created_at);
+CREATE TRIGGER IF NOT EXISTS orchestration_native_refs_no_update
+    BEFORE UPDATE ON orchestration_native_refs BEGIN
+        SELECT RAISE(ABORT, 'orchestration native references are immutable');
+    END;
+CREATE TRIGGER IF NOT EXISTS orchestration_native_refs_no_delete
+    BEFORE DELETE ON orchestration_native_refs BEGIN
+        SELECT RAISE(ABORT, 'orchestration native references are immutable');
+    END;
+CREATE TRIGGER IF NOT EXISTS orchestration_evidence_refs_no_update
+    BEFORE UPDATE ON orchestration_evidence_refs BEGIN
+        SELECT RAISE(ABORT, 'orchestration evidence references are immutable');
+    END;
+CREATE TRIGGER IF NOT EXISTS orchestration_evidence_refs_no_delete
+    BEFORE DELETE ON orchestration_evidence_refs BEGIN
+        SELECT RAISE(ABORT, 'orchestration evidence references are immutable');
+    END;
 
 CREATE TABLE IF NOT EXISTS state_meta (
     key TEXT PRIMARY KEY,
@@ -449,6 +782,7 @@ CREATE INDEX IF NOT EXISTS idx_session_model_usage_model ON session_model_usage(
 CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
     ON async_delegations(delivery_state, completed_at);
 """
+)
 
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
 # sessions_runtime_ledger_delete_guard: every delete path in this release retires a session's ledger rows
@@ -737,6 +1071,7 @@ END;
 # ``parent_session_id`` but NOT the marker, so they stay trigram-indexed.
 FTS_TRIGRAM_EXCLUDED_SOURCES = ("cron", "subagent")
 
+
 def fts_trigram_session_sql(alias: str = "") -> str:
     """Predicate over a ``sessions`` row selecting sessions whose rows belong in
     the trigram index; ``alias`` qualifies every column for joins. Shared by the
@@ -758,7 +1093,7 @@ CREATE VIEW IF NOT EXISTS messages_fts_trigram_src AS
     SELECT m.id, m.role, m.content, m.tool_name
     FROM messages AS m
     JOIN sessions AS s ON s.id = m.session_id
-    WHERE m.role <> 'tool' AND {fts_trigram_session_sql('s')};
+    WHERE m.role <> 'tool' AND {fts_trigram_session_sql("s")};
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_trigram USING fts5(
     content,
@@ -946,7 +1281,9 @@ FTS_VTABLE_LAYOUTS: dict[str, tuple[str, ...]] = {
 
 def _stored_vtables(cursor: sqlite3.Cursor) -> dict[str, str]:
     rows = cursor.execute(
-        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)", _FTS_DDL_TABLES).fetchall()
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)",
+        _FTS_DDL_TABLES,
+    ).fetchall()
     return {name: _stored_form(sql) for name, sql in rows}
 
 
@@ -963,7 +1300,10 @@ def _is_older_layout(table: str, stored: str) -> bool:
 def base_index_recognised(cursor: sqlite3.Cursor) -> bool:
     """``messages_fts`` holds a definition this code or an earlier release created; the open-time realign
     replaces nothing else."""
-    return _stored_vtables(cursor).get("messages_fts") in FTS_VTABLE_LAYOUTS["messages_fts"]
+    return (
+        _stored_vtables(cursor).get("messages_fts")
+        in FTS_VTABLE_LAYOUTS["messages_fts"]
+    )
 
 
 def base_index_realigned_on_open(stored: str) -> bool:
@@ -979,9 +1319,12 @@ def fts_layout_drift(cursor: sqlite3.Cursor) -> list[str]:
     (the trigram index is optional; the base index is created on open), nor is a base index the next open
     realigns, nor a definition this code does not recognise.
     """
-    return [table for table, stored in _stored_vtables(cursor).items()
-            if _is_older_layout(table, stored)
-            and not (table == "messages_fts" and base_index_realigned_on_open(stored))]
+    return [
+        table
+        for table, stored in _stored_vtables(cursor).items()
+        if _is_older_layout(table, stored)
+        and not (table == "messages_fts" and base_index_realigned_on_open(stored))
+    ]
 
 
 def fts_layout_current(cursor: sqlite3.Cursor) -> bool:
@@ -992,15 +1335,23 @@ def fts_layout_current(cursor: sqlite3.Cursor) -> bool:
         return False
     if "messages_fts" not in stored:
         return True
-    row = cursor.execute("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'messages_fts_src'").fetchone()
-    return row is not None and _stored_form(row[0]) == _expected_stored_sql(FTS_SQL, "VIEW", "messages_fts_src")
+    row = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'messages_fts_src'"
+    ).fetchone()
+    return row is not None and _stored_form(row[0]) == _expected_stored_sql(
+        FTS_SQL, "VIEW", "messages_fts_src"
+    )
 
 
 def base_source_view_is_stale(cursor: sqlite3.Cursor) -> bool:
     """``messages_fts_src`` exists but differs from what this code creates (``CREATE VIEW IF NOT EXISTS`` never
     replaces it)."""
-    row = cursor.execute("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'messages_fts_src'").fetchone()
-    return row is not None and _stored_form(row[0]) != _expected_stored_sql(FTS_SQL, "VIEW", "messages_fts_src")
+    row = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'messages_fts_src'"
+    ).fetchone()
+    return row is not None and _stored_form(row[0]) != _expected_stored_sql(
+        FTS_SQL, "VIEW", "messages_fts_src"
+    )
 
 
 # FTS5 shadow tables the virtual-table engine owns. `sqlite3 .recover` re-emits them
@@ -1010,7 +1361,9 @@ def base_source_view_is_stale(cursor: sqlite3.Cursor) -> bool:
 _FTS5_SHADOW_SUFFIXES = ("content", "data", "docsize", "idx", "config")
 
 
-def _drop_orphan_fts_shadow_tables(cursor: sqlite3.Cursor, families: Sequence[str]) -> list[str]:
+def _drop_orphan_fts_shadow_tables(
+    cursor: sqlite3.Cursor, families: Sequence[str]
+) -> list[str]:
     """Drop, per family, shadow tables whose virtual table row is absent from sqlite_master.
 
     Matches exact shadow names only (never a prefix LIKE, so the base family cannot reach
@@ -1028,17 +1381,21 @@ def _drop_orphan_fts_shadow_tables(cursor: sqlite3.Cursor, families: Sequence[st
         if vtable_live:
             continue
         shadows = [f"{family}_{suffix}" for suffix in _FTS5_SHADOW_SUFFIXES]
-        orphans = [row[0] for row in cursor.execute(
-            f"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ({','.join('?' for _ in shadows)})",
-            shadows,
-        ).fetchall()]
+        orphans = [
+            row[0]
+            for row in cursor.execute(
+                f"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ({','.join('?' for _ in shadows)})",
+                shadows,
+            ).fetchall()
+        ]
         if not orphans:
             continue
         for name in orphans:
             cursor.execute(f'DROP TABLE "{name}"')
         logger.warning(
             "Dropped orphan FTS5 shadow tables of %s (%s); the index is recreated from messages",
-            family, ", ".join(orphans),
+            family,
+            ", ".join(orphans),
         )
         repaired.append(family)
     return repaired

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import json
 import logging
 import re
+import uuid
 from typing import Any, Dict, Optional
 
 from agent.provider_projection import splice_provider_projection
@@ -43,6 +44,78 @@ class ResponseIntakeVerdict:
     finish_reason: Any
     result: Optional[dict[str, Any]] = None
     active_system_prompt: Any = None
+
+
+_FENCED_JSON_TOOL_CALL = re.compile(r"\A```(?:json)?\s*(.*?)\s*```\Z", re.IGNORECASE | re.DOTALL)
+
+
+def _parse_scoped_json_tool_call(content: Any, valid_tool_names: Any) -> tuple[str, dict] | None:
+    """Parse Qwen's exact JSON-as-text tool envelope against the current tool allowlist.
+
+    This is deliberately not a fuzzy parser: only a complete JSON object with
+    exactly ``name`` and ``arguments`` (or one ``function`` envelope), an
+    enabled tool name, and object arguments qualifies.
+    """
+    if not isinstance(content, str) or not isinstance(valid_tool_names, (set, frozenset, list, tuple)):
+        return None
+    candidate = content.strip()
+    fenced = _FENCED_JSON_TOOL_CALL.fullmatch(candidate)
+    if fenced:
+        candidate = fenced.group(1).strip()
+    try:
+        payload = json.loads(candidate)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if set(payload) == {"name", "arguments"}:
+        name, arguments = payload.get("name"), payload.get("arguments")
+    elif set(payload) == {"function"} and isinstance(payload.get("function"), dict):
+        function = payload["function"]
+        if set(function) != {"name", "arguments"}:
+            return None
+        name, arguments = function.get("name"), function.get("arguments")
+    else:
+        return None
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(name, str) or name not in valid_tool_names or not isinstance(arguments, dict):
+        return None
+    return name, arguments
+
+
+def _recover_scoped_json_tool_call(agent: Any, assistant_message: Any) -> bool:
+    """Promote an exact in-scope JSON envelope to a normal ToolCall object.
+
+    The standard executor still enforces the live enabled-tools set and
+    argument validation. No unknown/disabled name can be promoted.
+    """
+    if (
+        getattr(assistant_message, "finish_reason", None) != "stop"
+        or getattr(assistant_message, "tool_calls", None)
+    ):
+        return False
+    parsed = _parse_scoped_json_tool_call(
+        getattr(assistant_message, "content", None), getattr(agent, "valid_tool_names", None),
+    )
+    if parsed is None:
+        return False
+    name, arguments = parsed
+    from agent.transports.types import ToolCall
+    assistant_message.tool_calls = [ToolCall(
+        id="call_qwen_" + uuid.uuid4().hex, name=name,
+        arguments=json.dumps(arguments, ensure_ascii=False, separators=(",", ":")),
+    )]
+    assistant_message.content = None
+    assistant_message.finish_reason = "tool_calls"
+    logger.warning(
+        "Recovered a scoped JSON-as-text tool call as a structured call (tool=%s, model=%s).",
+        name, getattr(agent, "model", "unknown"),
+    )
+    return True
 
 
 def _coerce_content_text(raw: Any) -> str:
@@ -179,6 +252,12 @@ def normalize_model_response(
     # response guard can continue; another empty response may queue a fresh hint.
     agent._empty_response_retry_hint = None
     finish_reason = assistant_message.finish_reason
+    # Some Qwen local templates emit the intended call as JSON assistant text
+    # and end with stop instead of a structured tool_calls delta. Recover only
+    # exact envelopes naming a tool in this session's live allowlist. The
+    # normal executor still applies scope and argument validation.
+    if _recover_scoped_json_tool_call(agent, assistant_message):
+        finish_reason = assistant_message.finish_reason
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ResponseIntakeVerdict:
         return ResponseIntakeVerdict(

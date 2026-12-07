@@ -4,8 +4,9 @@ Resolution: in-memory cache (fresh, or stale served while one background daemon
 thread refreshes) → disk cache (~/.hermes/models_dev_cache.json, any age) →
 network only when no cache exists. Failed refreshes back off 5 min process-wide.
 Refreshes use ETag conditional GET when a servable registry is held. Hot paths
-pass ``allow_network=False`` and never do I/O. A corrupt/empty disk cache is
-quarantined, never served as ``{}``. ``models_dev.url`` in config.yaml = mirror."""
+pass ``allow_network=False`` to suppress fetching, but may read/quarantine disk caches.
+A corrupt/empty disk cache is quarantined, never served as ``{}``.
+``models_dev.url`` in config.yaml = mirror."""
 
 import contextlib
 import json
@@ -15,7 +16,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple, get_args
 
 from utils import atomic_json_write, atomic_write_text
 
@@ -106,6 +107,40 @@ class ModelCapabilities:
     context_window: int = 200000
     max_output_tokens: Optional[int] = None
     model_family: str = ""
+
+
+CapabilityField = Literal[
+    "supports_tools", "supports_vision", "supports_reasoning", "context_window",
+    "max_output_tokens", "model_family",
+]
+EvidenceSource = Literal[
+    "model_declared", "provider_declared", "builtin_declared", "user_override", "legacy_default",
+]
+EvidenceOrigin = Literal[
+    "models_dev_catalog", "provider_profile", "model_overrides", "builtin_metadata",
+    "model_id_heuristic", "unknown_model_default", "field_default",
+]
+VerificationStatus = Literal["unverified_static", "assumed", "unknown"]
+
+
+@dataclass(frozen=True, slots=True)
+class CapabilityEvidence:
+    """Static provenance at lookup time, not runtime verification or exact-route evidence.
+
+    Strings only: no references to configuration, providers or mutable catalog entries.
+    ``builtin_declared`` identifies Hermes's static assertions, not missing-field defaults.
+    """
+
+    field: CapabilityField
+    source: EvidenceSource
+    origin: EvidenceOrigin
+    verification_status: VerificationStatus
+
+
+_STATIC_EVIDENCE_SOURCES: dict[EvidenceOrigin, EvidenceSource] = {
+    "models_dev_catalog": "model_declared", "provider_profile": "provider_declared",
+    "builtin_metadata": "builtin_declared", "model_overrides": "user_override",
+}
 
 
 # Hermes provider names → models.dev provider IDs
@@ -828,10 +863,33 @@ def _override_to_catalog_shape(override: dict[str, Any]) -> tuple[dict[str, Any]
     return patch, vision
 
 
-def _merge_catalog_entry_with_override(raw: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+def _record_capability_origins(
+    raw: dict[str, Any], origin: EvidenceOrigin, evidence: Optional[dict[CapabilityField, EvidenceOrigin]],
+) -> None:
+    """Record supplied fields, including same-value patches; conversion handles unusable limits."""
+    if evidence is None:
+        return
+    for field, key in (
+        ("supports_tools", "tool_call"), ("supports_reasoning", "reasoning"), ("model_family", "family"),
+    ):
+        if key in raw:
+            evidence[field] = origin
+    for field, key in (("context_window", "context"), ("max_output_tokens", "output")):
+        if key in _dict_or_empty(raw.get("limit")):
+            evidence[field] = origin
+    if isinstance(_dict_or_empty(raw.get("modalities")).get("input"), list) or "attachment" in raw:
+        evidence["supports_vision"] = origin
+
+
+def _merge_catalog_entry_with_override(
+    raw: dict[str, Any], override: dict[str, Any], *,
+    _evidence: Optional[dict[CapabilityField, EvidenceOrigin]] = None,
+    _origin: EvidenceOrigin = "model_overrides",
+) -> dict[str, Any]:
     """Patch a catalog entry with a canonical-schema override. Sub-dicts (``limit``, ``modalities``) are
     merged, not clobbered — setting only ``context_window`` must not wipe the catalog's ``limit.output``."""
     shaped, vision_override = _override_to_catalog_shape(override)
+    _record_capability_origins(shaped, _origin, _evidence)
     merged = dict(raw)
     limit_patch = shaped.pop("limit", None)
     if limit_patch:
@@ -883,19 +941,38 @@ def _provider_model_capabilities(provider: str, model: str) -> dict[str, Any]:
 
 def _apply_overrides(
     provider: str, model: str, entry: Optional[dict[str, Any]], *, config: Optional[dict[str, Any]] = None,
+    _evidence: Optional[dict[CapabilityField, EvidenceOrigin]] = None,
 ) -> Optional[dict[str, Any]]:
     """Catalog/builtin metadata, patched by the plugin's declaration, then by the explicit user override.
     ``_UNKNOWN_MODEL_BASE`` is the base on a catalog miss; a fill-gap ``_default`` applies only when no
     source knows the model. None when nothing knows it."""
     builtin = _builtin_model_metadata(provider, model, config=config)
     base = entry if entry is not None else builtin
+    if base is not None:
+        _record_capability_origins(
+            base, "models_dev_catalog" if entry is not None else "builtin_metadata", _evidence,
+        )
     declared = _provider_model_capabilities(provider, model)
     if declared:
-        base = _merge_catalog_entry_with_override(base if base is not None else _UNKNOWN_MODEL_BASE, declared)
+        if base is None:
+            _record_capability_origins(_UNKNOWN_MODEL_BASE, "unknown_model_default", _evidence)
+        base = _merge_catalog_entry_with_override(
+            base if base is not None else _UNKNOWN_MODEL_BASE, declared,
+            _evidence=_evidence, _origin="provider_profile",
+        )
     override = _override_for(provider, model, catalog_hit=base is not None, config=config)
     if base is None:
         base = _relay_vision_marker_metadata(provider, model)
-    return base if override is None else _merge_catalog_entry_with_override(base if base is not None else _UNKNOWN_MODEL_BASE, override)
+        if base is not None:
+            _record_capability_origins(base, "model_id_heuristic", _evidence)
+            _record_capability_origins(_UNKNOWN_MODEL_BASE, "unknown_model_default", _evidence)
+    if override is None:
+        return base
+    if base is None:
+        _record_capability_origins(_UNKNOWN_MODEL_BASE, "unknown_model_default", _evidence)
+    return _merge_catalog_entry_with_override(
+        base if base is not None else _UNKNOWN_MODEL_BASE, override, _evidence=_evidence,
+    )
 
 
 def _entry_supports_vision(entry: dict[str, Any]) -> bool:
@@ -917,15 +994,63 @@ def get_model_capabilities(
     self-unblock path for custom/local models (#8731) and for models with wrong metadata in models.dev
     (#84482).
     """
+    return _resolve_model_capabilities(provider, model, allow_network=allow_network, config=config)
+
+
+def get_model_capabilities_with_evidence(
+    provider: str, model: str, *, allow_network: bool = False, config: Optional[dict[str, Any]] = None,
+) -> Optional[tuple[ModelCapabilities, tuple[CapabilityEvidence, ...]]]:
+    """Internal opt-in lookup: capabilities and immutable provenance from one resolution pass.
+
+    No published plugin API or runtime verification. Evidence describes the returned values at
+    resolution time; mutating the legacy capability object later does not update its evidence.
+    This is not a transactional snapshot of concurrently changing configuration.
+
+    ``allow_network=False`` disables catalog fetching, NOT filesystem side effects: existing cache
+    loading may read disk, populate memory, quarantine a corrupt cache and remove its ETag. No new
+    evidence cache or persistence is introduced. Configuration/provider resolution is unchanged.
+    """
+    origins: dict[CapabilityField, EvidenceOrigin] = {}
+    capabilities = _resolve_model_capabilities(
+        provider, model, allow_network=allow_network, config=config, _evidence=origins,
+    )
+    if capabilities is None:
+        return None
+    records: list[CapabilityEvidence] = []
+    for field in get_args(CapabilityField):
+        origin = origins.get(field, "field_default")
+        source = _STATIC_EVIDENCE_SOURCES.get(origin, "legacy_default")
+        status: VerificationStatus = "unverified_static"
+        if source == "legacy_default":
+            value = getattr(capabilities, field)
+            status = "unknown" if value is None or (field == "model_family" and value == "") else "assumed"
+        records.append(CapabilityEvidence(field, source, origin, status))
+    return capabilities, tuple(records)
+
+
+def _resolve_model_capabilities(
+    provider: str, model: str, *, allow_network: bool = False, config: Optional[dict[str, Any]] = None,
+    _evidence: Optional[dict[CapabilityField, EvidenceOrigin]] = None,
+) -> Optional[ModelCapabilities]:
+    """Shared value resolution; provenance follows the same merges and final default conversions."""
     models = _get_provider_models(provider, allow_network=allow_network, config=config)
     entry = _find_model_entry(models, model, provider) if models is not None else None
     unknown_base = (
         entry is None
         and _builtin_model_metadata(provider, model, config=config) is None
     )
-    raw = _apply_overrides(provider, model, entry, config=config)
+    raw = _apply_overrides(provider, model, entry, config=config, _evidence=_evidence)
     if raw is None:
         return None
+    context = _extract_limit(raw, "context")
+    output = _extract_limit(raw, "output")
+    if _evidence is not None:
+        if not context:
+            _evidence.pop("context_window", None)
+        if output is None:
+            _evidence.pop("max_output_tokens", None)
+        if not raw.get("family") and raw.get("family") != "":
+            _evidence.pop("model_family", None)
     return ModelCapabilities(
         supports_tools=bool(raw.get("tool_call", False)),
         supports_vision=(
@@ -934,8 +1059,8 @@ def get_model_capabilities(
             else _entry_supports_vision(raw)
         ),
         supports_reasoning=None if unknown_base and "reasoning" not in raw else bool(raw.get("reasoning", False)),
-        context_window=_extract_limit(raw, "context") or 200000,
-        max_output_tokens=_extract_limit(raw, "output"),
+        context_window=context or 200000,
+        max_output_tokens=output,
         model_family=raw.get("family", "") or "",
     )
 

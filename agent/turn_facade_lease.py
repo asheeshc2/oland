@@ -15,6 +15,9 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from agent.route_verdicts import (
+    runtime_evidence_transition, runtime_interrupt_mutation, runtime_session_mutation,
+)
 from agent.agent_init_session import agent_interface
 from process_identity import holder_namespace_token
 
@@ -143,9 +146,10 @@ class DurableTurnLease:
             try:
                 self.agent.interrupt(message, hard_cancel=True, tool_reason=_REASON_LEASE_LOST)
             except Exception:
-                self.agent._interrupt_requested = True
-                self.agent._interrupt_message = message
-                self.agent._tool_interrupt_reason = _REASON_LEASE_LOST
+                with runtime_interrupt_mutation(self.agent):
+                    self.agent._interrupt_requested = True
+                    self.agent._interrupt_message = message
+                    self.agent._tool_interrupt_reason = _REASON_LEASE_LOST
 
     def commit_liveness_abort(self, snapshot, message: str) -> bool:
         """Commit point for the watchdog's stall observation.
@@ -401,38 +405,41 @@ def admit_durable_turn_lease(
         # reads the transcript after a wait and adopts it only if it returns rows; that read
         # raising ends the turn.
         if reload_needed and durable is not False:
-            if announced:
-                agent._emit_status("Session is free; loading the latest transcript...")
-            # The holder may have compressed/rotated the session while we waited: reload only
-            # AFTER admission; an immediate acquisition skips this (needless prompt-cache miss).
-            latest_session_id = (
-                store.lineage.resolve_resume_target(session_id) if store is not None
-                else db.resolve_resume_session_id(session_id)
-            )
-            if latest_session_id:
-                agent.session_id = latest_session_id
-                task_context["session_id"] = latest_session_id
-            if store is not None:
-                from persistence.conversation.messages import ConversationRequest
+            with runtime_evidence_transition(agent) as transition:
+                if announced:
+                    agent._emit_status("Session is free; loading the latest transcript...")
+                # The holder may have compressed/rotated the session while we waited: reload only
+                # AFTER admission; an immediate acquisition skips this (needless prompt-cache miss).
+                latest_session_id = (
+                    store.lineage.resolve_resume_target(session_id) if store is not None
+                    else db.resolve_resume_session_id(session_id)
+                )
+                if latest_session_id:
+                    with runtime_session_mutation(agent):
+                        agent.session_id = latest_session_id
+                    task_context["session_id"] = latest_session_id
+                if store is not None:
+                    from persistence.conversation.messages import ConversationRequest
 
-                reloaded = [m.as_openai_message() for m in store.messages.read_conversation(
-                    agent.session_id, ConversationRequest(repair_alternation=True, include_row_ids=True))]
-            else:
-                reloaded = db.get_messages_as_conversation(
-                    agent.session_id, repair_alternation=True, include_row_ids=True
-                )
-            # Decide on the stored rows alone: an unknown row that reloads nothing keeps the
-            # caller's history, which already holds any carried input below.
-            if durable or reloaded:
-                # A follow-up that aborted an earlier wait carries that turn's never-persisted
-                # input only in memory (see carry_unadmitted_user_message); the reload drops it.
-                from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
-                reloaded.extend(
-                    m for m in (conversation_history or [])
-                    if isinstance(m, dict) and m.get(_PERSIST_AFTER_ADMISSION_INTERRUPT)
-                    and "_row_id" not in m
-                )
-                admission.conversation_history = reloaded
+                    reloaded = [m.as_openai_message() for m in store.messages.read_conversation(
+                        agent.session_id, ConversationRequest(repair_alternation=True, include_row_ids=True))]
+                else:
+                    reloaded = db.get_messages_as_conversation(
+                        agent.session_id, repair_alternation=True, include_row_ids=True
+                    )
+                # Decide on the stored rows alone: an unknown row that reloads nothing keeps the
+                # caller's history, which already holds any carried input below.
+                if durable or reloaded:
+                    # A follow-up that aborted an earlier wait carries that turn's never-persisted
+                    # input only in memory (see carry_unadmitted_user_message); the reload drops it.
+                    from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
+                    reloaded.extend(
+                        m for m in (conversation_history or [])
+                        if isinstance(m, dict) and m.get(_PERSIST_AFTER_ADMISSION_INTERRUPT)
+                        and "_row_id" not in m
+                    )
+                    admission.conversation_history = reloaded
+                transition.complete()
         lease.build_threads()
     except BaseException:
         # The façade never saw this lease; release here so an admitted row is not leaked.

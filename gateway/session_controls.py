@@ -934,7 +934,8 @@ class AuthorityConnection:
             # a finite viewer reads its ledger (tokens, cost, model, exit reason) from here, the same
             # dict the in-process one-shot wrote from `run_conversation`.
             from gateway.session_results import admission_result
-            saved = admission_result(authority_persistence(self.authority), receipt.admission_id)
+            store = authority_persistence(self.authority)
+            saved = await asyncio.to_thread(admission_result, store, receipt.admission_id)
             if saved is not None:
                 out['result'] = saved['result']
                 out['usage'] = saved.get('usage') or {}
@@ -945,8 +946,11 @@ class AuthorityConnection:
         receipt = await self.authority.receipt(self.actor, ref, admission_id)
         # A transferred steer also reads started (as its receiving claim): only its own claim is stopped here;
         # the transfer is refused below and settles with that claim.
-        if receipt.status == 'started' and authority_persistence(self.authority).admissions.get(
-                admission_id=admission_id).status == 'started':
+        current = None
+        if receipt.status == 'started':
+            store = authority_persistence(self.authority)
+            current = await asyncio.to_thread(store.admissions.get, admission_id=admission_id)
+        if receipt.status == 'started' and current is not None and current.status == 'started':
             # Stopped in this RPC: an editor that exits right after its cancel never sends a follow-up
             # interrupt. A stale generation means the turn already settled.
             try:

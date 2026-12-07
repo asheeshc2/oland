@@ -84,11 +84,16 @@ def _validate_task_verification(task: dict[str, Any], index: int) -> Optional[st
         if field not in verification:
             continue
         values = verification[field]
-        if not isinstance(values, list) or not values:
+        if not isinstance(values, list):
+            return f"Task {index} verification.{field} must be an array."
+        if field == "expected_files" and not values:
             return f"Task {index} verification.{field} must be a non-empty array."
         for value in values:
             if not isinstance(value, str) or not value.strip():
                 return f"Task {index} verification.{field} entries must be non-empty strings."
+
+    if not verification.get("expected_files") and not verification.get("checks"):
+        return f"Task {index} 'verification' must supply expected files or non-empty review checks."
 
     from pathlib import PurePosixPath, PureWindowsPath
     for item in verification.get("expected_files", []):

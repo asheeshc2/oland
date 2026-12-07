@@ -6,7 +6,6 @@ import logging
 from typing import List, Optional
 
 from toolsets import TOOLSETS, resolve_toolset
-from tools.delegate_tool_config import _get_inherit_mcp_toolsets
 
 logger = logging.getLogger("tools.delegate_tool")  # log-record parity with the origin module
 
@@ -21,19 +20,6 @@ DELEGATE_BLOCKED_TOOLS = frozenset(
     ]
 )
 DEFAULT_TOOLSETS = ["terminal", "file", "web"]
-
-def _is_mcp_toolset_name(name: str) -> bool:
-    """Return True for canonical MCP toolsets and their registered aliases."""
-    if not name:
-        return False
-    if str(name).startswith("mcp-"):
-        return True
-    try:
-        from tools.registry import registry
-        target = registry.get_toolset_alias_target(str(name))
-    except Exception:
-        target = None
-    return bool(target and str(target).startswith("mcp-"))
 
 def _expand_parent_toolsets(parent_toolsets: set) -> set:
     """Add every toolset whose tools are a subset of the parent's tools: a parent on a composite like ``hermes-cli``
@@ -78,9 +64,9 @@ def _resolve_child_toolsets(
     parent_agent, toolsets: Optional[list[str]], effective_role: str
 ) -> tuple[list[str], list[str]]:
     """``(enabled_toolsets, disabled_toolsets)`` for a child. Children never gain tools the parent lacks: explicit
-    ``toolsets`` are intersected with the parent's (composite-expanded) set, else the parent's enabled set is
-    inherited. Blocked tools are stripped twice — whole blocked toolsets here, and exact one-tool deny toolsets via
-    ``disabled_toolsets`` so blocked names inside mixed bundles (hermes-cli) are subtracted AFTER composite
+    ``toolsets`` are intersected with the parent's (composite-expanded) set as a strict allowlist, else the parent's
+    enabled set is inherited. Explicit scopes never inherit additional MCP toolsets. Blocked tools are stripped twice —
+    whole blocked toolsets here, and exact one-tool deny toolsets via ``disabled_toolsets`` so blocked names inside mixed bundles (hermes-cli) are subtracted AFTER composite
     expansion and survive registry refreshes. Orchestrators get ``delegation`` re-added unconditionally
     (role-granted, not inherited)."""
     # enabled_toolsets=None means "all tools", so derive from loaded tool names.
@@ -96,13 +82,10 @@ def _resolve_child_toolsets(
         parent_toolsets = set(DEFAULT_TOOLSETS)
 
     if toolsets:
+        # An explicit child scope is an allowlist, not a hint. Never append MCP
+        # toolsets here: doing so silently widens a deliberately narrowed child.
         expanded_parent = _expand_parent_toolsets(parent_toolsets)
         child_toolsets = [t for t in toolsets if t in expanded_parent]
-        if _get_inherit_mcp_toolsets():
-            # Append any parent MCP toolsets missing from the narrowed child.
-            child_toolsets += [
-                name for name in sorted(parent_toolsets) if _is_mcp_toolset_name(name) and name not in child_toolsets
-            ]
     elif parent_agent and parent_enabled is not None:
         child_toolsets = parent_enabled
     else:

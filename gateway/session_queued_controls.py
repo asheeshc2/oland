@@ -169,6 +169,8 @@ async def steer_queued(connection, ref, params):
         # The storage wait runs with no lock held; the registration above is the claim's fence.
         committed, fresh = await tracked_write(authority, partial(
             admissions.steer, epoch=authority.epoch, admission_id=admission_id, generation=generation))
+        from persistence.sqlite._orchestration_bridge import observe_steer
+        await authority._observe_orchestration("steer", observe_steer, admission_id)
     except AuthorityRefusal:
         # A definite refusal: nothing committed. Any other failure may follow a commit, so the fence
         # stays and the claim's settlement decides the row (a no-op when nothing committed).
@@ -182,6 +184,7 @@ async def steer_queued(connection, ref, params):
             # The claim ended first: the text reached nobody, so the admission is queued again.
             await tracked_write(authority, partial(admissions.revert_steer, epoch=authority.epoch,
                                                    admission_id=admission_id, generation=generation))
+            await authority._observe_orchestration("steer requeue", observe_steer, admission_id, reverted=True)
             with live.event_stream.lock:
                 _unregister(authority, session_id, generation, admission_id)
             authority._publish_pending(ref)

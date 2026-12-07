@@ -12,6 +12,10 @@ import os
 import shutil
 import sys
 
+from agent.route_verdicts import (
+    fail_runtime_evidence_transition,
+    runtime_evidence_failure_guard, runtime_evidence_transition, runtime_session_mutation,
+)
 from agent.i18n import t
 from hermes_constants import get_hermes_home
 from session_rules.session_ids import new_session_id
@@ -548,7 +552,8 @@ class CLISessionMixin:
         engine = getattr(agent, "context_compressor", None)
         if engine is not None and hasattr(engine, "on_session_end"):
             try:
-                engine.on_session_end(session_id or "", history_snapshot)
+                with runtime_evidence_failure_guard(agent):
+                    engine.on_session_end(session_id or "", history_snapshot)
             except Exception:
                 logger.debug("Context engine on_session_end failed at /new boundary", exc_info=True)
         # No memory manager → new_session() falls back to the inline switch path.
@@ -562,106 +567,113 @@ class CLISessionMixin:
             CLI_CONFIG, _parse_service_tier_config,
             _sync_process_session_id, datetime)
         from hermes_cli.cli_model_switch_mixin import _resolve_cli_reasoning
-        old_session_id = self.session_id
-        _boundary_snapshot = None
-        if self.agent:
-            if self.conversation_history:
-                # Context-engine boundary now; provider extraction is queued below (after
-                # rotation) so /new never blocks on the LLM-bound call.
-                _boundary_snapshot = self._launch_session_boundary_memory_flush(
-                    list(self.conversation_history), session_id=old_session_id)
-            from hermes_cli.cli_shutdown import _gateway_owns_session_end
-            if not _gateway_owns_session_end(self.agent):  # the gateway finalizes at end_session below
-                self._notify_session_boundary("on_session_finalize")
-
-        if self._session_db and old_session_id:
-            # /new can arrive mid-turn before _flush_messages_to_session_db() ran — flush
-            # the current turn to the OLD session before rotating or it is silently lost.
+        with runtime_evidence_transition(self.agent) as transition:
+            old_session_id = self.session_id
+            _boundary_snapshot = None
             if self.agent:
-                with contextlib.suppress(Exception):
-                    # Flush any un-persisted messages from the current turn to the old session *before*
-                    # rotating.  /new can be called mid-turn when _flush_messages_to_session_db() has not
-                    # yet run — without this, messages generated during the current turn are silently lost
-                    # on session rotation (#47202).
-                    # See #47202.
-                    # See #47202.
-                    self.agent._flush_messages_to_session_db(
-                        self.conversation_history, conversation_history=self.conversation_history)
-            with contextlib.suppress(Exception):
-                self._session_db.end_session(old_session_id, "new_session")
-            self._discard_session_if_empty(old_session_id)
+                if self.conversation_history:
+                    # Context-engine boundary now; provider extraction is queued below (after
+                    # rotation) so /new never blocks on the LLM-bound call.
+                    _boundary_snapshot = self._launch_session_boundary_memory_flush(
+                        list(self.conversation_history), session_id=old_session_id)
+                from hermes_cli.cli_shutdown import _gateway_owns_session_end
+                if not _gateway_owns_session_end(self.agent):  # the gateway finalizes at end_session below
+                    self._notify_session_boundary("on_session_finalize")
 
-        self.session_start = datetime.now()
-        # The gateway's new session; getattr: tests drive new_session unbound (main's mint then).
-        self.session_id = getattr(self, "_new_session_id", lambda now: new_session_id(now))(self.session_start)
-        # getattr: tests drive new_session unbound against a SimpleNamespace stand-in.
-        getattr(self, "_write_terminal_breadcrumb", lambda: None)()
-        self.conversation_history = []
-        self._pending_title = None
-        self._resumed = False
-        # An explicit -m/--model was for the previous session only.
-        self._explicit_model_override = False
-        # Session-scoped overrides (/model --session, /fast, one-turn restores) don't carry over.
-        # Re-derive model/provider and service tier from config.yaml so a session-only switch never leaks
-        # into the next session (#48055, #23131).
-        self._pending_one_turn_model_restore = None
-        self.service_tier = _parse_service_tier_config(CLI_CONFIG["agent"].get("service_tier", ""))
-        _reset_model_to_config_default(self, silent)
-        # After the model reset: the effort belongs to the model the fresh session lands on (a /reasoning
-        # session override is dropped, the default model's per-model override is kept).
-        _resolve_cli_reasoning(self)
-        _sync_process_session_id(self.session_id)
+            if self._session_db and old_session_id:
+                # /new can arrive mid-turn before _flush_messages_to_session_db() ran — flush
+                # the current turn to the OLD session before rotating or it is silently lost.
+                if self.agent:
+                    with contextlib.suppress(Exception), runtime_evidence_failure_guard(self.agent):
+                        # Flush any un-persisted messages from the current turn to the old session *before*
+                        # rotating.  /new can be called mid-turn when _flush_messages_to_session_db() has not
+                        # yet run — without this, messages generated during the current turn are silently lost
+                        # on session rotation (#47202).
+                        # See #47202.
+                        # See #47202.
+                        if self.agent._flush_messages_to_session_db(
+                            self.conversation_history, conversation_history=self.conversation_history) is False:
+                            fail_runtime_evidence_transition(self.agent)
+                with contextlib.suppress(Exception), runtime_evidence_failure_guard(self.agent):
+                    self._session_db.end_session(old_session_id, "new_session")
+                self._discard_session_if_empty(old_session_id)
 
-        if self.agent:
-            self.agent.session_id = self.session_id
-            self.agent.session_start = self.session_start
-            self.agent.reasoning_config = self.reasoning_config
-            self.agent.reset_session_state()
-            if hasattr(self.agent, "_last_flushed_db_idx"):
-                self.agent._last_flushed_db_idx = 0
-            if hasattr(self.agent, "_todo_store"):
-                with contextlib.suppress(Exception):
-                    from tools.todo_tool import TodoStore
-                    self.agent._todo_store = TodoStore()
-            if hasattr(self.agent, "_invalidate_system_prompt"):
-                self.agent._invalidate_system_prompt()
+            self.session_start = datetime.now()
+            # The gateway's new session; getattr: tests drive new_session unbound (main's mint then).
+            self.session_id = getattr(self, "_new_session_id", lambda now: new_session_id(now))(self.session_start)
+            # getattr: tests drive new_session unbound against a SimpleNamespace stand-in.
+            getattr(self, "_write_terminal_breadcrumb", lambda: None)()
+            self.conversation_history = []
+            self._pending_title = None
+            self._resumed = False
+            # An explicit -m/--model was for the previous session only.
+            self._explicit_model_override = False
+            # Session-scoped overrides (/model --session, /fast, one-turn restores) don't carry over.
+            # Re-derive model/provider and service tier from config.yaml so a session-only switch never leaks
+            # into the next session (#48055, #23131).
+            self._pending_one_turn_model_restore = None
+            self.service_tier = _parse_service_tier_config(CLI_CONFIG["agent"].get("service_tier", ""))
+            _reset_model_to_config_default(self, silent)
+            # After the model reset: the effort belongs to the model the fresh session lands on (a /reasoning
+            # session override is dropped, the default model's per-model override is kept).
+            _resolve_cli_reasoning(self)
+            _sync_process_session_id(self.session_id)
 
-            if self._session_db:
-                with contextlib.suppress(Exception):
-                    self.agent._session_db_created = False
-                    self._session_db.create_session(
-                        session_id=self.session_id,
-                        source=os.environ.get("HERMES_SESSION_SOURCE", "cli"),
-                        model=self.model,
-                        model_config={
-                            "max_iterations": self.max_turns, "reasoning_config": self.reasoning_config,
-                        })
-                    self.agent._session_db_created = True
+            session_agent = self.agent
+            if session_agent:
+                with runtime_evidence_transition(session_agent) as session_transition:
+                    with runtime_session_mutation(session_agent):
+                        session_agent.session_id = self.session_id
+                    session_agent.session_start = self.session_start
+                    session_agent.reasoning_config = self.reasoning_config
+                    session_agent.reset_session_state()
+                    if hasattr(session_agent, "_last_flushed_db_idx"):
+                        session_agent._last_flushed_db_idx = 0
+                    if hasattr(session_agent, "_todo_store"):
+                        with contextlib.suppress(Exception), runtime_evidence_failure_guard(session_agent):
+                            from tools.todo_tool import TodoStore
+                            session_agent._todo_store = TodoStore()
+                    if hasattr(session_agent, "_invalidate_system_prompt"):
+                        session_agent._invalidate_system_prompt()
+
+                    if self._session_db:
+                        with contextlib.suppress(Exception), runtime_evidence_failure_guard(session_agent):
+                            session_agent._session_db_created = False
+                            self._session_db.create_session(
+                                session_id=self.session_id,
+                                source=os.environ.get("HERMES_SESSION_SOURCE", "cli"),
+                                model=self.model,
+                                model_config={
+                                    "max_iterations": self.max_turns, "reasoning_config": self.reasoning_config,
+                                })
+                            session_agent._session_db_created = True
+                        if title:
+                            title = _apply_new_session_title(self, title)
+                    # Tell memory providers the session_id rotated (reset=True flushes per-session
+                    # state) BEFORE the plugin on_session_reset hook. With old history, end-of-session
+                    # extraction and this switch are queued as ONE task on the serialized worker —
+                    # end strictly before switch, without blocking /new. No history → switch inline.
+                    _mm = getattr(session_agent, "_memory_manager", None)
+                    with contextlib.suppress(Exception), runtime_evidence_failure_guard(session_agent):
+                        if _mm is not None and _boundary_snapshot:
+                            _mm.commit_session_boundary_async(
+                                _boundary_snapshot, new_session_id=self.session_id,
+                                parent_session_id=old_session_id or "", reason="new_session")
+                        elif _mm is not None:
+                            _mm.on_session_switch(
+                                self.session_id, parent_session_id=old_session_id or "",
+                                reset=True, reason="new_session")
+                    from hermes_cli.cli_shutdown import _gateway_owns_session_end
+                    if not _gateway_owns_session_end(session_agent):  # the gateway resets when end_session closes it
+                        self._notify_session_boundary("on_session_reset")
+                    session_transition.complete()
+
+            if not silent:
                 if title:
-                    title = _apply_new_session_title(self, title)
-            # Tell memory providers the session_id rotated (reset=True flushes per-session
-            # state) BEFORE the plugin on_session_reset hook. With old history, end-of-session
-            # extraction and this switch are queued as ONE task on the serialized worker —
-            # end strictly before switch, without blocking /new. No history → switch inline.
-            _mm = getattr(self.agent, "_memory_manager", None)
-            with contextlib.suppress(Exception):
-                if _mm is not None and _boundary_snapshot:
-                    _mm.commit_session_boundary_async(
-                        _boundary_snapshot, new_session_id=self.session_id,
-                        parent_session_id=old_session_id or "", reason="new_session")
-                elif _mm is not None:
-                    _mm.on_session_switch(
-                        self.session_id, parent_session_id=old_session_id or "",
-                        reset=True, reason="new_session")
-            from hermes_cli.cli_shutdown import _gateway_owns_session_end
-            if not _gateway_owns_session_end(self.agent):  # the gateway resets when end_session closes it
-                self._notify_session_boundary("on_session_reset")
-
-        if not silent:
-            if title:
-                print(t("cli.session.new_session_titled", title=title))
-            else:
-                print(t("cli.session.new_session"))
+                    print(t("cli.session.new_session_titled", title=title))
+                else:
+                    print(t("cli.session.new_session"))
+            transition.complete()
 
     def _consume_pending_resume_selection(self, text: str) -> bool:
         """Resolve a bare numeric reply following a bare ``/resume`` prompt.
@@ -1012,19 +1024,25 @@ class CLISessionMixin:
                     for line in render_compress_result(result):
                         print(f"  {line}")
                     return
-                self.conversation_history = result.after_messages
-                # _compress_context ends the old session and creates a child session on the
-                # agent. Sync the CLI's session_id so /status, /resume, exit summary and title
-                # generation point at the live continuation, not the ended parent.
-                agent_sid = getattr(self.agent, "session_id", None)
-                if agent_sid and agent_sid != self.session_id:
-                    from tools.approval_yolo import transfer_session_yolo
-                    transfer_session_yolo(self.session_id, agent_sid)
-                    self.session_id = self.agent.session_id
-                    self._write_terminal_breadcrumb()
-                    self._pending_title = None
-                    # Persist the new handoff from offset 0 so resume can recover it after exit.
-                    self.agent._flush_messages_to_session_db(self.conversation_history, None)
+                # Compression's worker transition has ended. Fence only the CLI handoff;
+                # success here cannot repair an earlier compression/adoption failure.
+                with runtime_evidence_transition(self.agent) as transition:
+                    success = True
+                    self.conversation_history = result.after_messages
+                    # Point CLI status/resume/title handling at the live continuation.
+                    agent_sid = getattr(self.agent, "session_id", None)
+                    if agent_sid and agent_sid != self.session_id:
+                        from tools.approval_yolo import transfer_session_yolo
+                        transfer_session_yolo(self.session_id, agent_sid)
+                        self.session_id = self.agent.session_id
+                        self._write_terminal_breadcrumb()
+                        self._pending_title = None
+                        # Adoption can rejoin unstamped retained-tail rows after publication.
+                        flush_result = self.agent._flush_messages_to_session_db(self.conversation_history, None)
+                        if flush_result is False:
+                            fail_runtime_evidence_transition(self.agent)
+                            success = False
+                    transition.complete(success, reestablished=False)
                 finalize_context_engine_compression_notification(self.agent, committed=True)
                 summary = result.summary
                 if summary.get("aborted") or summary.get("fallback_used") or summary.get("refused_would_grow"):

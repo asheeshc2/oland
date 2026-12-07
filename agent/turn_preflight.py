@@ -9,6 +9,7 @@ overflow warnings. Nothing here imports ``agent.conversation_loop`` at module le
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -432,4 +433,6 @@ def _proactive_tool_result_prune(
         # bodies survive only as one-line markers, so the repeat-read dedup must stop answering
         # "unchanged" for them or the reload the marker asks for is refused.
         _reset_read_dedup_caches(effective_task_id, session_id=agent.session_id or "")
+    with contextlib.suppress(Exception):
+        agent._tool_guardrails.reset_read_progress_after_context_boundary()
     return pruned_msgs

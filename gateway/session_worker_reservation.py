@@ -74,10 +74,16 @@ def reserve_admission_worker(authority, *, admission_id, process, principal_id, 
     """
     authority._require_admission_open()
     pid, birth = verify_worker_identity(process, hello)
-    return asdict(authority_persistence(authority).worker_executions.reserve_for_admission(
+    store = authority_persistence(authority)
+    scope = asdict(store.worker_executions.reserve_for_admission(
         epoch=authority.epoch, admission_id=admission_id, principal_id=principal_id,
         profile_id=authority.profile_id, pid=pid, birth=birth, secret=secrets.token_urlsafe(32),
         owner=owner_rule(), worker_subject=worker_subject))
+    from persistence.sqlite._orchestration_bridge import best_effort, observe_worker_reservation
+    admission = store.admissions.get(admission_id=admission_id)
+    if admission is not None:
+        best_effort("managed worker reservation", observe_worker_reservation, store.orchestration, admission, scope)
+    return scope
 
 
 def lose_admission_worker(authority, row, scope):

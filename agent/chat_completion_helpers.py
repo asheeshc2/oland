@@ -23,6 +23,16 @@ import uuid
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
+# Preserve the existing observer entry points while sharing one pure implementation.
+from agent.transports.rejection import (
+    project_rejection_request as _rejection_request_projection,
+    classify_stream_control_rejection as _structured_stream_control_rejection,
+)
+
+from agent.route_verdicts import (
+    RejectionRequestProjection, capture_runtime_rejection_attempt, publish_runtime_rejection,
+    runtime_rejection_stream,
+)
 
 from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale_timeout
 from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
@@ -1706,6 +1716,8 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
                         from agent.conversation_compression import _reset_read_dedup_caches
 
                         _reset_read_dedup_caches(task_id, session_id=getattr(agent, "session_id", None) or "")
+                    with contextlib.suppress(Exception):
+                        agent._tool_guardrails.reset_read_progress_after_context_boundary()
 
     from agent.reasoning_carriers import carrier_record
     if record := carrier_record(assistant_message):
@@ -2638,6 +2650,8 @@ class _StreamingCall(StreamingWaitMonitor):
 
     def __init__(self, agent, api_kwargs: dict, on_first_delta):
         self.agent = agent
+        self._rejection_scope = self._rejection_token = self._rejection_attempt = None
+        self._rejection_abandoned = False
         self.api_kwargs = api_kwargs
         self.on_first_delta = on_first_delta
         self.worker = None  # request thread; None in inline mode
@@ -2707,6 +2721,7 @@ class _StreamingCall(StreamingWaitMonitor):
 
     def _start_stream_attempt(self) -> int:
         with self.stream_attempt_lock:
+            self._rejection_attempt = None
             self.stream_attempt_state["current"] += 1
             attempt_id = int(self.stream_attempt_state["current"])
         # Attempt-local: a dead attempt's prompt progress must not mask the next load notice, and
@@ -2887,6 +2902,19 @@ class _StreamingCall(StreamingWaitMonitor):
         # #93650: as above — the streaming path carries the same bulk
         # messages/tools payload and pays the same client-side walk.
         stream_kwargs = bypass_chat_sdk_request_transform(stream_kwargs, request_client)
+        # The scope predates client acquisition; any intervening transition invalidates capture.
+        try:
+            projection = _rejection_request_projection(stream_kwargs)
+            with self.stream_attempt_lock:
+                attempt_id = int(self.stream_attempt_state["current"])
+            attempt = (capture_runtime_rejection_attempt(
+                self.agent, self._rejection_scope, request_client, projection, attempt_id, self._rejection_token)
+                if projection is not None else None)
+            with self.stream_attempt_lock:
+                self._rejection_attempt = attempt
+        except Exception:
+            # Observability must never prevent the original SDK invocation.
+            self._rejection_attempt = None
         return request_client.chat.completions.create(**stream_kwargs)
 
     def _chat_stream_created(self, raw_stream: Any) -> None:
@@ -3496,6 +3524,31 @@ class _StreamingCall(StreamingWaitMonitor):
             diagnostic=True,
         )
 
+    def _observe_stream_control_rejection(self, error: Exception) -> None:
+        try:
+            attempt = self._rejection_attempt
+            if attempt is None:
+                return
+            classified = _structured_stream_control_rejection(error, attempt.projection)
+            if classified is None:
+                return
+            # Cancellation and publication use stream-attempt -> observation lock order.
+            with self.stream_attempt_lock:
+                state = self.stream_attempt_state
+                if (self._rejection_abandoned or self._request_cancelled["value"]
+                        or self.deltas_were_sent["yes"] or attempt.number != state["current"]
+                        or attempt.number in state["cancelled"]):
+                    return
+                publish_runtime_rejection(self.agent, attempt, *classified)
+        except Exception:
+            # No raw error/request information is logged or retained by the observer.
+            return
+
+    def _abandon_wedged_worker(self, elapsed: float, attempt: int, kind: str) -> None:
+        with self.stream_attempt_lock:
+            self._rejection_abandoned = True
+        super()._abandon_wedged_worker(elapsed, attempt, kind)
+
     def _handle_stream_error(self, e: Exception, attempt: int, max_retries: int) -> bool:
         """Classify a failed attempt: True = retry; False = stop with
         ``result["error"]`` set (unless our own interrupt force-closed the
@@ -3506,6 +3559,7 @@ class _StreamingCall(StreamingWaitMonitor):
         if self._request_cancelled["value"]:
             logger.debug("Streaming worker caught %s after request cancellation — exiting without retry.", type(e).__name__)
             return False
+        self._observe_stream_control_rejection(e)
         e = self._as_lifetime_error(e)  # a cap kill: transient, and its copy names the setting
         _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout, StreamLifetimeExceeded))
         # ReadError: abort/reset mid-body (stale-kill shutdown under a parked reader, ECONNRESET) — retry loop owns it.
@@ -3774,7 +3828,8 @@ class _StreamingCall(StreamingWaitMonitor):
             self._stale_counted_attempts.add(attempt)
         # Mark cancelled BEFORE force-closing so the worker treats the forced
         # transport error as a cancel, not a network error (#6600).
-        self._request_cancelled["value"] = True
+        with self.stream_attempt_lock:
+            self._request_cancelled["value"] = True
         logger.debug("Force-closing streaming httpx client due to interrupt (not a network error).")
         # Same as the stale kill: the pool sweep can miss the connection checked out for the
         # in-flight body read, so shut down the attempt's own socket too (#98974).
@@ -3867,47 +3922,48 @@ class _StreamingCall(StreamingWaitMonitor):
     def run(self):
         """Resolve the stale timeout, run the request (worker thread or inline),
         drive the heartbeat/stale/interrupt monitor, then translate the outcome."""
-        self._resolve_stale_timeout()
-        # Delegated children and cron turns run the request INLINE (a worker inside
-        # their nested pools wedges before the socket opens) but must still STREAM
-        # (edge proxies kill silent POSTs). Only the poll loop moves to a monitor
-        # thread, which never issues a request, so the no-worker deadlock fix holds.
-        self._call_done = threading.Event()
-        self._monitor_interrupted = {"yes": False}
-        if should_use_direct_api_call(self.agent):
-            self.worker = None
-            monitor = threading.Thread(
-                target=_context_thread_target(self._monitor_loop), name="stream-inline-monitor", daemon=True)
-            monitor.start()
-            try:
-                self._run_call()
-            finally:
-                monitor.join(timeout=2.0)
-        else:
-            self.worker = threading.Thread(target=_context_thread_target(self._run_call), daemon=True)
-            self.worker.start()
-            self._monitor_loop()
-        if self._monitor_interrupted["yes"]:
-            raise InterruptedError("Agent interrupted during streaming API call")
-        if self.agent._interrupt_requested:  # worker returned early before the monitor saw the flag
-            raise InterruptedError("Agent interrupted during streaming API call (post-worker)")
-        # Read the outcome once: an abandoned worker can still write into ``self.result`` later.
-        error, response = self.result["error"], self.result["response"]
-        if self._abandon_error is not None:
-            # Same bounded Relay join as /stop (#81521), before the retry opens a new scope.
-            _join_worker_for_relay_teardown(self.worker, label="Abandoned streaming")
-            error, response = self._abandon_error, None
-            self._forget_invisible_deltas(error)  # nothing visible: retry, not a stub
-        if error is not None:
-            if self.deltas_were_sent["yes"]:
-                return self._partial_stream_stub(error)
-            raise error
-        if response is not None:
-            _reset_stale_streak(self.agent)  # provider proved responsive: clear the breaker
-        # Propagate first-chunk timing for the ``post_api_request`` hook.
-        if isinstance(self.clients.diag, dict) and self.clients.diag.get("first_chunk_at"):
-            self.agent._last_api_first_chunk_at = float(self.clients.diag["first_chunk_at"])
-        return response
+        with runtime_rejection_stream(self.agent) as (self._rejection_scope, self._rejection_token):
+            self._resolve_stale_timeout()
+            # Delegated children and cron turns run the request INLINE (a worker inside
+            # their nested pools wedges before the socket opens) but must still STREAM
+            # (edge proxies kill silent POSTs). Only the poll loop moves to a monitor
+            # thread, which never issues a request, so the no-worker deadlock fix holds.
+            self._call_done = threading.Event()
+            self._monitor_interrupted = {"yes": False}
+            if should_use_direct_api_call(self.agent):
+                self.worker = None
+                monitor = threading.Thread(
+                    target=_context_thread_target(self._monitor_loop), name="stream-inline-monitor", daemon=True)
+                monitor.start()
+                try:
+                    self._run_call()
+                finally:
+                    monitor.join(timeout=2.0)
+            else:
+                self.worker = threading.Thread(target=_context_thread_target(self._run_call), daemon=True)
+                self.worker.start()
+                self._monitor_loop()
+            if self._monitor_interrupted["yes"]:
+                raise InterruptedError("Agent interrupted during streaming API call")
+            if self.agent._interrupt_requested:  # worker returned early before the monitor saw the flag
+                raise InterruptedError("Agent interrupted during streaming API call (post-worker)")
+            # Read the outcome once: an abandoned worker can still write into ``self.result`` later.
+            error, response = self.result["error"], self.result["response"]
+            if self._abandon_error is not None:
+                # Same bounded Relay join as /stop (#81521), before the retry opens a new scope.
+                _join_worker_for_relay_teardown(self.worker, label="Abandoned streaming")
+                error, response = self._abandon_error, None
+                self._forget_invisible_deltas(error)  # nothing visible: retry, not a stub
+            if error is not None:
+                if self.deltas_were_sent["yes"]:
+                    return self._partial_stream_stub(error)
+                raise error
+            if response is not None:
+                _reset_stale_streak(self.agent)  # provider proved responsive: clear the breaker
+            # Propagate first-chunk timing for the ``post_api_request`` hook.
+            if isinstance(self.clients.diag, dict) and self.clients.diag.get("first_chunk_at"):
+                self.agent._last_api_first_chunk_at = float(self.clients.diag["first_chunk_at"])
+            return response
 
 
 def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=None):

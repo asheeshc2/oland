@@ -339,6 +339,8 @@ def _micro_compact_after_turn(agent, messages, final_response, logger, task_id) 
                     from agent.conversation_compression import _reset_read_dedup_caches
 
                     _reset_read_dedup_caches(task_id, session_id=agent.session_id or "")
+                    with suppress(Exception):
+                        agent._tool_guardrails.reset_read_progress_after_context_boundary()
             if _before != len(messages):
                 logger.info("Micro-compaction: %d -> %d messages", _before, len(messages))
     except Exception as _mc_err:

@@ -32,6 +32,7 @@ from agent.prompt_caching import (
 )
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
 from agent.runtime_cwd import resolve_agent_cwd
+from agent.route_verdicts import runtime_evidence_transition, runtime_rejection_request
 from agent.surface_switch import (
     identity_line_value, note_inert_pinned_tools, runtime_host_value, stage_surface_switch_note,
 )
@@ -1547,21 +1548,39 @@ def _run_phase(fn, agent, state: _LoopState, **extra):
     return verdict
 
 
+def _run_nous_guard_phase(agent, state: _LoopState):
+    if agent.provider != "nous":
+        return _run_phase(nous_rate_limit_guard, agent, state)
+    # The phase can apply a server-announced promotion, even one arriving after our pending read.
+    # Fence the existing direct writer here; no-op phases cannot recover a failed establishment.
+    with runtime_evidence_transition(agent) as transition:
+        pending = getattr(agent, "_nous_pending_model_switch", None)
+        prior_model = agent.model
+        verdict = _run_phase(nous_rate_limit_guard, agent, state)
+        known = type(pending) in (tuple, list) and len(pending) == 2
+        promoted = (known and prior_model == pending[0] and prior_model != pending[1]
+                    and agent.model == pending[1] and not getattr(agent, "_nous_pending_model_switch", None))
+        no_op = not pending or (known and prior_model != pending[0])
+        transition.complete(no_op or promoted, reestablished=bool(promoted))
+        return verdict
+
+
 def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
     """One API call with its retry/recovery loop (guard → build → call → check, error handlers).
 
     Returns a turn result dict when a phase ends the turn, else None once the loop is left
     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
     while s.retry_count < s.max_retries:
-        _ng = _run_phase(nous_rate_limit_guard, agent, s)
+        _ng = _run_nous_guard_phase(agent, s)
         if _ng.action == "return":
             return _ng.result
         if _ng.action == "break":
             return None
         try:
             _run_phase(build_api_request, agent, s)
-            if _run_phase(perform_api_call, agent, s).action == "break":
-                return None
+            with runtime_rejection_request(agent, s.api_request_id):
+                if _run_phase(perform_api_call, agent, s).action == "break":
+                    return None
             _rc = _run_phase(check_api_response, agent, s)
             if _rc.action == "return":
                 return _rc.result

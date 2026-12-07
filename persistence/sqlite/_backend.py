@@ -62,6 +62,7 @@ CAPABILITY_ATTRIBUTES: tuple[str, ...] = (
     "bindings",
     "coordination",
     "worker_executions",
+    "orchestration",
     "maintenance",
     "state_meta",
     "profile_identity",

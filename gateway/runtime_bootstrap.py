@@ -9,6 +9,8 @@ import time
 _PURPOSE_CAPABILITIES = {
     'interactive': frozenset({'session:create', 'session:read', 'session:submit',
                               'session:control', 'session:approve', 'session:respond'}),
+    # Internal M2-D dispatch: one existing-session submission, never an interactive viewer.
+    'orchestration-dispatch': frozenset({'session:submit'}),
     'native-http': frozenset({'http:owner'}),
     # Same-user host operation, not permission to read or mutate another profile.
     'native-profile-create': frozenset({'profiles:create'}),

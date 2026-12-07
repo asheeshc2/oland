@@ -18,8 +18,13 @@ from __future__ import annotations
 import copy
 import logging
 from typing import Any, Dict, List, Optional
+from agent.route_verdicts import (
+    observe_runtime_transition,
+    runtime_evidence_transition,
+    fail_runtime_evidence_transition,
+    ROUTE_VERDICT_FIELDS,
+)
 
-from agent.route_verdicts import ROUTE_VERDICT_FIELDS
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +118,7 @@ def _capture(agent: Any) -> dict[str, Any]:
     }
 
 
+@observe_runtime_transition
 def _reinstall(agent: Any, state: dict[str, Any]) -> None:
     from agent.route_binding import reinstall_runtime_snapshot
     reinstall_runtime_snapshot(agent, state["snapshot"])
@@ -144,33 +150,35 @@ def begin_voice_turn_route(agent: Any, messages: list[dict[str, Any]], system_pr
     target = _route_target(agent, cfg)
     if target is None and effort is None:
         return system_prompt
-    state: dict[str, Any] = {"reasoning_config": copy.deepcopy(getattr(agent, "reasoning_config", None))}
-    agent._voice_route_state = state
-    if target is not None:
-        state.update(_capture(agent))
-        reason = ""
-        try:
-            from agent.route_binding import bind_route_entry
-            if bind_route_entry(agent, target, target["provider"], target["model"], commit_pool_choice=False) is None:
-                reason = "provider not configured"
-        except Exception as exc:  # health: allow BLE001 -- any bind failure falls back to the main model with a notice
-            reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-        if not reason and not _fits(agent, messages, system_prompt):
-            reason = "the conversation is larger than its context window"
-        if reason:
-            _reinstall(agent, state)
-            _warn_once(agent, target, reason)
-            agent._voice_route_state = {"reasoning_config": state["reasoning_config"]}
-            return agent._cached_system_prompt or system_prompt
-        if (choice := getattr(agent, "_route_pool_choice", None)) is not None:
-            choice.commit()  # the voice model takes the turn: its pool key is now in use
-        from agent.chat_completion_helpers import rewrite_prompt_model_identity
-        rewrite_prompt_model_identity(agent, agent.model, agent.provider)
-        agent._turn_route_task = TASK
-        logger.info("Voice turn routed to %s (%s)", agent.model, agent.provider)
-    if effort is not None:
-        agent.reasoning_config = _voice_reasoning(agent, effort)
-    return agent._cached_system_prompt or system_prompt
+    with runtime_evidence_transition(agent) as transition:
+        state: dict[str, Any] = {"reasoning_config": copy.deepcopy(getattr(agent, "reasoning_config", None))}
+        agent._voice_route_state = state
+        if target is not None:
+            state.update(_capture(agent))
+            reason = ""
+            try:
+                from agent.route_binding import bind_route_entry
+                if bind_route_entry(agent, target, target["provider"], target["model"], commit_pool_choice=False) is None:
+                    reason = "provider not configured"
+            except Exception as exc:  # health: allow BLE001 -- any bind failure falls back to the main model with a notice
+                reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+            if not reason and not _fits(agent, messages, system_prompt):
+                reason = "the conversation is larger than its context window"
+            if reason:
+                fail_runtime_evidence_transition(agent)
+                _reinstall(agent, state)
+                _warn_once(agent, target, reason)
+                agent._voice_route_state = {"reasoning_config": state["reasoning_config"]}
+                return transition.result(agent._cached_system_prompt or system_prompt)
+            if (choice := getattr(agent, "_route_pool_choice", None)) is not None:
+                choice.commit()  # the voice model takes the turn: its pool key is now in use
+            from agent.chat_completion_helpers import rewrite_prompt_model_identity
+            rewrite_prompt_model_identity(agent, agent.model, agent.provider)
+            agent._turn_route_task = TASK
+            logger.info("Voice turn routed to %s (%s)", agent.model, agent.provider)
+        if effort is not None:
+            agent.reasoning_config = _voice_reasoning(agent, effort)
+        return transition.result(agent._cached_system_prompt or system_prompt)
 
 
 class _SessionRuntimeView:
@@ -203,17 +211,22 @@ def end_voice_turn_route(agent: Any) -> None:
     state = getattr(agent, "_voice_route_state", None)
     if not state:
         return
-    agent._voice_route_state = None
-    agent._turn_route_task = ""
-    try:
-        if "snapshot" in state:
-            if getattr(agent, "_reasoning_floor_required", False):
-                # The voice model 400'd on the disable this turn: start the next voice turn at the floor.
-                from agent.auxiliary_reasoning_floor import remember_reasoning_floor
-                remember_reasoning_floor(agent.provider, agent.base_url, {"model": agent.model}, None)
-            _reinstall(agent, state)
-    except Exception:
-        logger.warning("Voice turn route restore failed; the next turn re-resolves the main runtime",
-                       exc_info=True)
-        agent._fallback_activated = True  # restore_primary_runtime takes it from here
-    agent.reasoning_config = state["reasoning_config"]
+    with runtime_evidence_transition(agent) as transition:
+        agent._voice_route_state = None
+        agent._turn_route_task = ""
+        restored = False
+        try:
+            if "snapshot" in state:
+                if getattr(agent, "_reasoning_floor_required", False):
+                    # The voice model 400'd on the disable this turn: start the next voice turn at the floor.
+                    from agent.auxiliary_reasoning_floor import remember_reasoning_floor
+                    remember_reasoning_floor(agent.provider, agent.base_url, {"model": agent.model}, None)
+                _reinstall(agent, state)
+                restored = True
+        except Exception:
+            fail_runtime_evidence_transition(agent)
+            logger.warning("Voice turn route restore failed; the next turn re-resolves the main runtime",
+                           exc_info=True)
+            agent._fallback_activated = True  # restore_primary_runtime takes it from here
+        agent.reasoning_config = state["reasoning_config"]
+        transition.complete(reestablished=restored)

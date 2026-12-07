@@ -51,6 +51,11 @@ def settle_recovered_unattended(store, epoch) -> int:
         try:
             store.admissions.resolve_unknown(epoch=epoch, admission_id=row['admission_id'],
                                              generation=row['generation'], notice=AUTOMATION_INTERRUPTED_NOTICE)
+            from persistence.sqlite._orchestration_bridge import best_effort, observe_terminal
+            resolved = store.admissions.get(admission_id=row['admission_id'])
+            if resolved is not None:
+                best_effort("unattended recovery resolution", observe_terminal, store.orchestration,
+                            resolved, outcome="interrupted")
         except AuthorityRefusal as exc:
             logger.warning('Lost automation admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue

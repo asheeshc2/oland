@@ -133,3 +133,69 @@ def test_child_terminal_verification_fails_closed_when_terminal_unavailable(monk
     assert result["accepted"] is False
     assert result["verification_status"] == "unavailable"
 
+
+
+def _run_child_with_verification(monkeypatch, verification_result):
+    from tools import delegate_review
+    from tools.delegate_tool import _run_single_child
+    from tests.tools.test_delegate_output_schema import _StubChild, _StubParent
+
+    child = _StubChild(["Child completed the task."])
+    child._delegate_verification = {"expected_files": ["result.txt"]}
+
+    monkeypatch.setattr(
+        delegate_review,
+        "verify_expected_files_in_child",
+        lambda **kwargs: dict(verification_result),
+    )
+
+    return _run_single_child(
+        0, "Create result.txt", child, _StubParent()
+    )
+
+
+def test_run_single_child_accepts_verified_artifact(monkeypatch):
+    entry = _run_child_with_verification(monkeypatch, {
+        "files_valid": True,
+        "checked_files": ["result.txt"],
+        "missing_files": [],
+        "invalid_paths": [],
+        "accepted": True,
+        "verification_status": "passed",
+    })
+
+    assert entry["status"] == "completed"
+    assert entry["accepted"] is True
+    assert entry["verification"]["verification_status"] == "passed"
+
+
+def test_run_single_child_fails_when_expected_artifact_is_missing(monkeypatch):
+    entry = _run_child_with_verification(monkeypatch, {
+        "files_valid": False,
+        "checked_files": [],
+        "missing_files": ["result.txt"],
+        "invalid_paths": [],
+        "accepted": False,
+        "verification_status": "failed",
+    })
+
+    assert entry["status"] == "failed"
+    assert entry["accepted"] is False
+    assert entry["verification"]["missing_files"] == ["result.txt"]
+
+
+def test_run_single_child_does_not_accept_unavailable_verification(monkeypatch):
+    entry = _run_child_with_verification(monkeypatch, {
+        "files_valid": False,
+        "checked_files": [],
+        "missing_files": [],
+        "invalid_paths": ["<verification unavailable>"],
+        "accepted": False,
+        "verification_status": "unavailable",
+        "verification_error": "Child terminal unavailable",
+    })
+
+    assert entry["status"] == "failed"
+    assert entry["accepted"] is False
+    assert entry["verification"]["verification_status"] == "unavailable"
+    assert entry["verification"]["verification_error"] == "Child terminal unavailable"

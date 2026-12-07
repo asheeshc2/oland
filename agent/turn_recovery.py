@@ -17,6 +17,9 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.route_verdicts import (
+    observe_runtime_transition, runtime_evidence_transition, route_visit,
+)
 from agent.conversation_compression import COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE
 from agent.fast_mode import fast_mode_unprovisioned, mark_fast_mode_unavailable
 from agent.model_metadata import is_output_cap_error, parse_available_output_tokens_from_error
@@ -34,7 +37,6 @@ from agent.turn_failure_copy import (
     CONTENT_POLICY_NEXT_STEPS, content_policy_copy, exhausted_copy, limit_reset_copy, nonretryable_copy,
     provider_label_for, site_copy, stamp_failure,
 )
-from agent.route_verdicts import route_visit
 from agent.turn_retry_state import TurnRetryState
 from agent.turn_recovery_codex import _codex_soft_failure_error, _is_codex_token_expired, _recover_stale_codex_reasoning
 from hermes_constants import display_hermes_home
@@ -115,6 +117,7 @@ def _try_refresh_nous_paid_entitlement_credentials(agent) -> bool:
         return False
 
 
+@observe_runtime_transition
 def _repair_transport_credentials(agent: Any) -> bool:
     """Strip non-ASCII from ``_client_kwargs["default_headers"]`` and the API key.
 
@@ -319,13 +322,14 @@ def recover_before_classification(
         and agent.api_mode == "anthropic_messages"
         and not getattr(agent, "_bedrock_converse_fallback_attempted", False)
     ):
-        agent._bedrock_converse_fallback_attempted = True
-        agent.api_mode = "bedrock_converse"
-        agent._bedrock_region = getattr(agent, "_bedrock_region", None) or "us-east-1"
-        agent.client = None  # Drop the AnthropicBedrock client
-        agent._client_kwargs = {}
-        _vlines(agent, "⚠️  AnthropicBedrock SDK streaming failed — falling back to native Converse API for this session.")
-        return True, active_system_prompt
+        with runtime_evidence_transition(agent) as transition:
+            agent._bedrock_converse_fallback_attempted = True
+            agent.api_mode = "bedrock_converse"
+            agent._bedrock_region = getattr(agent, "_bedrock_region", None) or "us-east-1"
+            agent.client = None  # Drop the AnthropicBedrock client
+            agent._client_kwargs = {}
+            _vlines(agent, "⚠️  AnthropicBedrock SDK streaming failed — falling back to native Converse API for this session.")
+            return transition.result((True, active_system_prompt))
     return False, active_system_prompt
 
 
@@ -580,8 +584,10 @@ def _recover_welcome_tier(agent: Any, classified: Any, _retry: TurnRetryState) -
         target = alternates[0] if alternates else None
         if target and target != requested:
             try:
-                agent.model = target
-                agent._nous_model_switch = (requested, target)
+                with runtime_evidence_transition(agent) as transition:
+                    agent.model = target
+                    agent._nous_model_switch = (requested, target)
+                    transition.complete()
             except Exception:
                 return False
             _vlines(agent, f"↪️  {requested} isn't available without signing in; using {target} for now. Retrying...")

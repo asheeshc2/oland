@@ -6,9 +6,12 @@
 import logging
 import threading
 import time
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from typing import Any, Optional
 
+from agent.route_verdicts import (
+    observe_runtime_transition, runtime_evidence_transition, fail_runtime_evidence_transition,
+)
 from agent.lazy_forward import forward as _forward, forward_static as _forward_static, lazy_attr as _lazy_attr
 from hermes_cli.timeouts import get_provider_request_timeout
 from utils import base_url_host_matches, env_float
@@ -285,6 +288,7 @@ class ClientLifecycleMixin:
         )
         return drained
 
+    @observe_runtime_transition
     def _replace_primary_openai_client(self, *, reason: str) -> bool:
         with self._openai_client_lock():
             old_client = getattr(self, "client", None)
@@ -311,23 +315,27 @@ class ClientLifecycleMixin:
         return True
 
     def _ensure_primary_openai_client(self, *, reason: str) -> Any:
-        with self._openai_client_lock():
-            client = getattr(self, "client", None)
-            if client is not None and not self._is_openai_client_closed(client):
-                return client
-            try:
-                new_client = self._create_openai_client(self._client_kwargs, reason=reason, shared=True)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to recreate closed OpenAI client (%s) %s error=%s", reason, self._client_log_context(), exc,
-                )
-                raise RuntimeError("Failed to recreate closed OpenAI client") from exc
-            self.client = new_client
-        logger.warning(
-            "Detected closed shared OpenAI client; recreated before use (%s) %s", reason, self._client_log_context(),
-        )
-        self._close_openai_client(client, reason=f"replace:{reason}", shared=True)
-        return new_client
+        # Enter only for a rebuild; finish after releasing the existing client lock so local
+        # credential-pool inspection cannot introduce a client-lock -> pool-lock dependency.
+        with ExitStack() as observation:
+            with self._openai_client_lock():
+                client = getattr(self, "client", None)
+                if client is not None and not self._is_openai_client_closed(client):
+                    return client
+                transition = observation.enter_context(runtime_evidence_transition(self))
+                try:
+                    new_client = self._create_openai_client(self._client_kwargs, reason=reason, shared=True)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to recreate closed OpenAI client (%s) %s error=%s", reason, self._client_log_context(), exc,
+                    )
+                    raise RuntimeError("Failed to recreate closed OpenAI client") from exc
+                self.client = new_client
+            logger.warning(
+                "Detected closed shared OpenAI client; recreated before use (%s) %s", reason, self._client_log_context(),
+            )
+            self._close_openai_client(client, reason=f"replace:{reason}", shared=True)
+            return transition.result(new_client)
 
     @staticmethod
     def _api_kwargs_have_image_parts(api_kwargs: dict) -> bool:
@@ -567,6 +575,7 @@ class ClientLifecycleMixin:
         self._client_kwargs["api_key"] = self.api_key
         self._client_kwargs["base_url"] = self.base_url
 
+    @observe_runtime_transition
     def _adopt_openai_credentials(self, api_key: str, base_url: str, *, reason: str) -> bool:
         """Apply a fresh key/base_url to the OpenAI-style kwargs and rebuild the shared client."""
         from agent.route_verdicts import reset_route_verdicts_if_moved
@@ -581,82 +590,84 @@ class ClientLifecycleMixin:
             return False
         # No silent account swap: a non-singleton credential (manual pool entry, explicit api_key=) must not be
         # replaced by the device_code singleton's tokens — the pool's reactive recovery owns that case.
-        try:
-            from hermes_cli import auth as _auth
-            resolve = (
-                _auth.resolve_codex_runtime_credentials if self.provider == "openai-codex"
-                else _auth.resolve_xai_oauth_runtime_credentials
-            )
-            singleton_now = resolve(refresh_if_expiring=False)
-        except Exception as exc:
-            logger.debug("%s singleton read failed: %s", self.provider, exc)
-            return False
-        singleton_key = str(singleton_now.get("api_key") or "").strip()
-        old_key = str(self.api_key or "").strip()
-        if singleton_key and old_key and singleton_key != old_key:
-            logger.debug(
-                "%s singleton tokens differ from the active api_key; skipping singleton force-refresh to avoid "
-                "silent account swap. Reactive credential rotation should go through the pool.", self.provider,
-            )
-            return False
-        try:
-            creds = resolve(force_refresh=force)
-        except Exception as exc:
-            logger.debug("%s credential refresh failed: %s", self.provider, exc)
-            return False
-        api_key, base_url = creds.get("api_key"), creds.get("base_url")
-        if not _valid_credential_pair(api_key, base_url):
-            return False
-        # No NEW token minted (the resolver returns the same stale token when refresh fails) → False.
-        if old_key and api_key.strip() == old_key:
-            logger.debug("%s credential refresh returned the same token; refresh likely failed silently", self.provider)
-            return False
-        return self._adopt_openai_credentials(api_key, base_url, reason=f"{self.provider}_credential_refresh")
+        with runtime_evidence_transition(self) as transition:
+            try:
+                from hermes_cli import auth as _auth
+                resolve = (
+                    _auth.resolve_codex_runtime_credentials if self.provider == "openai-codex"
+                    else _auth.resolve_xai_oauth_runtime_credentials
+                )
+                singleton_now = resolve(refresh_if_expiring=False)
+            except Exception as exc:
+                logger.debug("%s singleton read failed: %s", self.provider, exc)
+                return transition.result(False)
+            singleton_key = str(singleton_now.get("api_key") or "").strip()
+            old_key = str(self.api_key or "").strip()
+            if singleton_key and old_key and singleton_key != old_key:
+                logger.debug(
+                    "%s singleton tokens differ from the active api_key; skipping singleton force-refresh to avoid "
+                    "silent account swap. Reactive credential rotation should go through the pool.", self.provider,
+                )
+                return transition.result(False)
+            try:
+                creds = resolve(force_refresh=force)
+            except Exception as exc:
+                logger.debug("%s credential refresh failed: %s", self.provider, exc)
+                return transition.result(False)
+            api_key, base_url = creds.get("api_key"), creds.get("base_url")
+            if not _valid_credential_pair(api_key, base_url):
+                return transition.result(False)
+            # No NEW token minted (the resolver returns the same stale token when refresh fails) → False.
+            if old_key and api_key.strip() == old_key:
+                logger.debug("%s credential refresh returned the same token; refresh likely failed silently", self.provider)
+                return transition.result(False)
+            return transition.result(self._adopt_openai_credentials(api_key, base_url, reason=f"{self.provider}_credential_refresh"))
 
     def _try_refresh_nous_client_credentials(self, *, force: bool = True, require_account: str | None = None) -> bool:
         # Portal serves anthropic/* on the native Messages route, so either client kind may hold the expiring JWT.
         if self.provider != "nous" or self.api_mode not in ("chat_completions", "anthropic_messages"):
             return False
-        try:
-            from hermes_cli.auth import resolve_nous_runtime_credentials
-            timeout = env_float("HERMES_NOUS_TIMEOUT_SECONDS", 15)
-            # Pass the bearer that just 401'd so a refresh already done by a sibling process is
-            # adopted instead of rotating the grant again.
-            creds = resolve_nous_runtime_credentials(
-                timeout_seconds=timeout, force_refresh=force, stale_access_token=self.api_key or None,
-            )
-        except Exception as exc:
-            logger.debug("Nous credential refresh failed: %s", exc)
-            return False
-        api_key, base_url = creds.get("api_key"), creds.get("base_url")
-        if not _valid_credential_pair(api_key, base_url):
-            return False
-        if (str(api_key).strip() == str(self.api_key or "").strip()
-                and str(base_url).strip().rstrip("/") == str(self.base_url or "").strip().rstrip("/")):
-            return False  # store holds the same key on the same route: nothing to adopt, no client rebuild
-        if require_account is not None:
+        with runtime_evidence_transition(self) as transition:
             try:
-                from hermes_cli.auth_constants import _decode_jwt_claims
-                new_account = _decode_jwt_claims(str(api_key)).get("sub")
-            except Exception:
-                new_account = None
-            if str(new_account or "") != require_account:
-                logger.info(
-                    "Nous pre-expiry adoption skipped: the store's key belongs to a different account "
-                    "than the one in hand; keeping the current credential."
+                from hermes_cli.auth import resolve_nous_runtime_credentials
+                timeout = env_float("HERMES_NOUS_TIMEOUT_SECONDS", 15)
+                # Pass the bearer that just 401'd so a refresh already done by a sibling process is
+                # adopted instead of rotating the grant again.
+                creds = resolve_nous_runtime_credentials(
+                    timeout_seconds=timeout, force_refresh=force, stale_access_token=self.api_key or None,
                 )
-                return False
-        if self.api_mode == "anthropic_messages":
-            from agent.route_verdicts import reset_route_verdicts_if_moved
-            prior_base_url = self.base_url
-            self.api_key, self.base_url = api_key.strip(), base_url.strip().rstrip("/")
-            reset_route_verdicts_if_moved(self, prior_base_url)
-            self._anthropic_api_key, self._anthropic_base_url = self.api_key, self.base_url
-            self._rebuild_anthropic_client()
-            return True
-        # Nous requests should not inherit OpenRouter-only attribution headers.
-        self._client_kwargs.pop("default_headers", None)
-        return self._adopt_openai_credentials(api_key, base_url, reason="nous_credential_refresh")
+            except Exception as exc:
+                logger.debug("Nous credential refresh failed: %s", exc)
+                return transition.result(False)
+            api_key, base_url = creds.get("api_key"), creds.get("base_url")
+            if not _valid_credential_pair(api_key, base_url):
+                return transition.result(False)
+            if (str(api_key).strip() == str(self.api_key or "").strip()
+                    and str(base_url).strip().rstrip("/") == str(self.base_url or "").strip().rstrip("/")):
+                return transition.result(False)
+            if require_account is not None:
+                try:
+                    from hermes_cli.auth_constants import _decode_jwt_claims
+                    new_account = _decode_jwt_claims(str(api_key)).get("sub")
+                except Exception:
+                    new_account = None
+                if str(new_account or "") != require_account:
+                    logger.info(
+                        "Nous pre-expiry adoption skipped: the store's key belongs to a different account "
+                        "than the one in hand; keeping the current credential."
+                    )
+                    return transition.result(False)
+            if self.api_mode == "anthropic_messages":
+                from agent.route_verdicts import reset_route_verdicts_if_moved
+                prior_base_url = self.base_url
+                self.api_key, self.base_url = api_key.strip(), base_url.strip().rstrip("/")
+                reset_route_verdicts_if_moved(self, prior_base_url)
+                self._anthropic_api_key, self._anthropic_base_url = self.api_key, self.base_url
+                self._rebuild_anthropic_client()
+                return transition.result(True)
+            # Nous requests should not inherit OpenRouter-only attribution headers.
+            self._client_kwargs.pop("default_headers", None)
+            return transition.result(self._adopt_openai_credentials(api_key, base_url, reason="nous_credential_refresh"))
 
     # Adopt a fresh key this many seconds before the one in hand expires. Wider than the store's
     # own refresh skew (120 s) so the keepalive has normally already minted the replacement.
@@ -777,50 +788,54 @@ class ClientLifecycleMixin:
         if not self._should_adopt_env_credentials(api_key, base_url, default_base):
             self._env_creds_seen = (base_url, api_key)
             return False
-        from hermes_cli.route_identity import normalize_route_base_url
-        route_changed = normalize_route_base_url(self.base_url) != normalize_route_base_url(base_url)
-        prior_api_key, prior_base_url = self.api_key, self.base_url
-        prior_client_kwargs = dict(self._client_kwargs)
-        from agent.route_verdicts import apply_route_verdicts, snapshot_route_verdicts
-        prior_verdicts = snapshot_route_verdicts(self)
-        self.api_key, self.base_url = api_key, base_url
-        self._sync_client_kwargs_credentials()
-        # A base-url change moves the route: recompute TLS material and default headers.
-        self._reapply_route_client_config(route_changed=route_changed)
-        if not self._replace_primary_openai_client(reason="env_credential_refresh"):
-            # Leave the baseline un-advanced (retry next turn); roll the agent back to match the live client.
-            self.api_key, self.base_url = prior_api_key, prior_base_url
-            self._client_kwargs.clear()
-            self._client_kwargs.update(prior_client_kwargs)
-            apply_route_verdicts(self, prior_verdicts)
-            return False
-        # Rebind the pool entry id to the adopted key, or the next 429 quarantines the wrong credential.
-        try:
-            from agent.agent_runtime_helpers import sync_credential_pool_entry_id
-            sync_credential_pool_entry_id(self)
-        except Exception:
-            logger.debug("sync_credential_pool_entry_id after env refresh failed", exc_info=True)
-        self._env_creds_seen = (base_url, api_key)
-        logger.info("Applied updated .env credentials for %s: endpoint %s", self.provider, self.base_url)
-        return True
+        with runtime_evidence_transition(self) as transition:
+            from hermes_cli.route_identity import normalize_route_base_url
+            route_changed = normalize_route_base_url(self.base_url) != normalize_route_base_url(base_url)
+            prior_api_key, prior_base_url = self.api_key, self.base_url
+            prior_client_kwargs = dict(self._client_kwargs)
+            from agent.route_verdicts import apply_route_verdicts, snapshot_route_verdicts
+            prior_verdicts = snapshot_route_verdicts(self)
+            self.api_key, self.base_url = api_key, base_url
+            self._sync_client_kwargs_credentials()
+            # A base-url change moves the route: recompute TLS material and default headers.
+            self._reapply_route_client_config(route_changed=route_changed)
+            if not self._replace_primary_openai_client(reason="env_credential_refresh"):
+                # Leave the baseline un-advanced (retry next turn); roll the agent back to match the live client.
+                self.api_key, self.base_url = prior_api_key, prior_base_url
+                self._client_kwargs.clear()
+                self._client_kwargs.update(prior_client_kwargs)
+                apply_route_verdicts(self, prior_verdicts)
+                return transition.result(False)
+            # Rebind the pool entry id to the adopted key, or the next 429 quarantines the wrong credential.
+            try:
+                from agent.agent_runtime_helpers import sync_credential_pool_entry_id
+                sync_credential_pool_entry_id(self)
+            except Exception:
+                fail_runtime_evidence_transition(self)
+                logger.debug("sync_credential_pool_entry_id after env refresh failed", exc_info=True)
+            self._env_creds_seen = (base_url, api_key)
+            logger.info("Applied updated .env credentials for %s: endpoint %s", self.provider, self.base_url)
+            return transition.result(True)
 
     def _try_refresh_vertex_client_credentials(self) -> bool:
         """Re-mint the Vertex OAuth2 token (~1h TTL; long sessions 401 on the expired bearer) and rebuild the client."""
         if self.api_mode != "chat_completions" or self.provider != "vertex":
             return False
-        try:
-            from agent.vertex_adapter import get_vertex_config
-            token, base_url = get_vertex_config()
-        except Exception as exc:
-            logger.debug("Vertex credential refresh failed: %s", exc)
-            return False
-        ok = _valid_credential_pair(token, base_url) and self._adopt_openai_credentials(
-            token, base_url, reason="vertex_credential_refresh",
-        )
-        if ok:
-            logger.info("Vertex AI OAuth token refreshed")
-        return ok
+        with runtime_evidence_transition(self) as transition:
+            try:
+                from agent.vertex_adapter import get_vertex_config
+                token, base_url = get_vertex_config()
+            except Exception as exc:
+                logger.debug("Vertex credential refresh failed: %s", exc)
+                return transition.result(False)
+            ok = _valid_credential_pair(token, base_url) and self._adopt_openai_credentials(
+                token, base_url, reason="vertex_credential_refresh",
+            )
+            if ok:
+                logger.info("Vertex AI OAuth token refreshed")
+            return transition.result(ok)
 
+    @observe_runtime_transition
     def _try_refresh_provider_runtime_credentials(self, *, reason: str) -> bool:
         """Re-mint the live credential through the provider profile's ``refresh_runtime_credentials``
         and rebuild the shared client (caller enforces the single-shot guard). ``reason``:
@@ -859,43 +874,44 @@ class ClientLifecycleMixin:
         current_key = str(self._anthropic_api_key or "")
         if not official_host and not (current_key.startswith("sk-ant-") or getattr(self, "_is_anthropic_oauth", False)):
             return False
-        try:
-            from agent.anthropic_credentials import resolve_anthropic_token
-            new_token = resolve_anthropic_token(model=self.model)
-        except Exception as exc:
-            logger.debug("Anthropic credential refresh failed: %s", exc)
-            return False
-        new_token = new_token.strip() if isinstance(new_token, str) else ""
-        if not new_token or new_token == self._anthropic_api_key:
-            return False
-        with suppress(Exception):
-            self._anthropic_client.close()
-        try:
-            base_url = getattr(self, "_anthropic_base_url", None)
-            self._anthropic_client = self._build_direct_anthropic_client(new_token, base_url)
-        except Exception as exc:
-            logger.warning("Failed to rebuild Anthropic client after credential refresh: %s", exc)
-            return False
-        old_token = self._anthropic_api_key
-        self._anthropic_api_key, self._is_anthropic_oauth = new_token, self._anthropic_oauth_flag(new_token)
-        # Claude Code revokes the old token on refresh: every holder of it (agent.api_key, the compressor's
-        # main_runtime, the fallback-restore snapshot) must move too, or compression 401s for the session's life.
-        if self.api_key == old_token:
-            self.api_key = new_token
-        cc = getattr(self, "context_compressor", None)
-        if cc is not None and getattr(cc, "api_key", None) == old_token:
-            cc.api_key = new_token
-        rt = getattr(self, "_primary_runtime", None) or {}
-        if rt.get("anthropic_api_key") == old_token:  # fallback restore rebuilds from the key + flag pair
-            rt["is_anthropic_oauth"] = self._is_anthropic_oauth
-        for k in ("api_key", "anthropic_api_key", "compressor_api_key"):
-            if rt.get(k) == old_token:
-                rt[k] = new_token
-        # The turn's aux runtime was published before the first request triggered this refresh, so
-        # same-turn `auto` aux calls (approvals, goal judge, plugin llm) would still send the revoked token.
-        from agent.auxiliary_key_rotation import rotate_runtime_main_api_key
-        rotate_runtime_main_api_key(old_token, new_token)
-        return True
+        with runtime_evidence_transition(self) as transition:
+            try:
+                from agent.anthropic_credentials import resolve_anthropic_token
+                new_token = resolve_anthropic_token(model=self.model)
+            except Exception as exc:
+                logger.debug("Anthropic credential refresh failed: %s", exc)
+                return transition.result(False)
+            new_token = new_token.strip() if isinstance(new_token, str) else ""
+            if not new_token or new_token == self._anthropic_api_key:
+                return transition.result(False)
+            with suppress(Exception):
+                self._anthropic_client.close()
+            try:
+                base_url = getattr(self, "_anthropic_base_url", None)
+                self._anthropic_client = self._build_direct_anthropic_client(new_token, base_url)
+            except Exception as exc:
+                logger.warning("Failed to rebuild Anthropic client after credential refresh: %s", exc)
+                return transition.result(False)
+            old_token = self._anthropic_api_key
+            self._anthropic_api_key, self._is_anthropic_oauth = new_token, self._anthropic_oauth_flag(new_token)
+            # Claude Code revokes the old token on refresh: every holder of it (agent.api_key, the compressor's
+            # main_runtime, the fallback-restore snapshot) must move too, or compression 401s for the session's life.
+            if self.api_key == old_token:
+                self.api_key = new_token
+            cc = getattr(self, "context_compressor", None)
+            if cc is not None and getattr(cc, "api_key", None) == old_token:
+                cc.api_key = new_token
+            rt = getattr(self, "_primary_runtime", None) or {}
+            if rt.get("anthropic_api_key") == old_token:  # fallback restore rebuilds from the key + flag pair
+                rt["is_anthropic_oauth"] = self._is_anthropic_oauth
+            for k in ("api_key", "anthropic_api_key", "compressor_api_key"):
+                if rt.get(k) == old_token:
+                    rt[k] = new_token
+            # The turn's aux runtime was published before the first request triggered this refresh, so
+            # same-turn `auto` aux calls (approvals, goal judge, plugin llm) would still send the revoked token.
+            from agent.auxiliary_key_rotation import rotate_runtime_main_api_key
+            rotate_runtime_main_api_key(old_token, new_token)
+            return transition.result(True)
 
     # ------------------------------------------------------------------ route-derived client config
     def _apply_client_headers_for_base_url(self, base_url: str, *, apply_user_headers: bool = True) -> None:
@@ -939,6 +955,7 @@ class ClientLifecycleMixin:
         if merged:
             self._client_kwargs["default_headers"] = merged
 
+    @observe_runtime_transition
     def _swap_credential(self, entry) -> bool:
         """Adopt *entry* as the live credential. Returns False, changing nothing, when the entry's
         route cannot serve this conversation's model (a conversation's model is never rewritten by a

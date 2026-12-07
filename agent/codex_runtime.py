@@ -253,8 +253,14 @@ def _record_codex_app_server_compaction(agent, turn, *, approx_tokens: int | Non
         if not getattr(turn, "token_usage_last", None):
             compressor.last_prompt_tokens, compressor.last_completion_tokens = -1, 0
             compressor.awaiting_real_usage_after_compression = True
-    # Provider-side context was rewritten; the usage anchor's transcript snapshot no longer matches.
+    # Provider-side context was rewritten; invalidate all context-local repeat-read evidence.
     set_usage_anchor(agent, None)
+    with suppress(Exception):
+        agent._tool_guardrails.reset_read_progress_after_context_boundary()
+    if task_id := getattr(agent, "_current_task_id", None):
+        with suppress(Exception):
+            from agent.conversation_compression import _reset_read_dedup_caches
+            _reset_read_dedup_caches(task_id, session_id=getattr(agent, "session_id", None) or "")
     agent._last_compaction_in_place = False
     _call_guarded(getattr(agent, "event_callback", None) or None, "event_callback error on codex session:compress",
                   args=("session:compress", {

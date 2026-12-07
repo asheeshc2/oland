@@ -1111,8 +1111,26 @@ import tools.delegate_tool_dispatch as dtd
 parent = MagicMock(); parent._delegate_depth = 0; parent.session_id = "sess"; parent._interrupt_requested = False
 parent._active_children = []; parent._active_children_lock = None
 def child(task_index, goal, child=None, parent_agent=None, **kw):
-    return {"task_index": task_index, "status": "completed", "summary": f"done: {goal}", "api_calls": 1,
-            "duration_seconds": 0.1, "model": "m", "exit_reason": "completed"}
+    expected_contract = {"expected_files": ["result.txt"]}
+    assert kw.get("verification") == expected_contract
+    return {
+        "task_index": task_index,
+        "status": "completed",
+        "summary": f"done: {goal}",
+        "api_calls": 1,
+        "duration_seconds": 0.1,
+        "model": "m",
+        "exit_reason": "completed",
+        "accepted": True,
+        "verification": {
+            "files_valid": True,
+            "checked_files": ["result.txt"],
+            "missing_files": [],
+            "invalid_paths": [],
+            "accepted": True,
+            "verification_status": "passed",
+        },
+    }
 def build(**kw):
     c = MagicMock(); c._delegate_role = "leaf"; c._subagent_id = f"s{kw['task_index']}"; return c
 creds = {"model": "m", "provider": None, "base_url": None, "api_key": None, "api_mode": None, "command": None, "args": None}
@@ -1123,7 +1141,14 @@ def held_finalize(*a, **k):
     open(os.environ["REPRO_MARKER"], "w").write("child-returned")
     time.sleep(600)
 dtd._finalize_child_results = held_finalize
-dt.delegate_task(tasks=[{"goal": "single background subagent"}], background=True, parent_agent=parent)
+dt.delegate_task(
+    tasks=[{
+        "goal": "single background subagent",
+        "verification": {"expected_files": ["result.txt"]},
+    }],
+    background=True,
+    parent_agent=parent,
+)
 time.sleep(600)
 '''
     proc = subprocess.Popen([sys.executable, "-u", "-c", producer], cwd=repo, env=env,
@@ -1148,6 +1173,10 @@ print(json.dumps(q.get_nowait(), sort_keys=True))
     evt = json.loads(second.stdout.strip().splitlines()[-1])
     (entry,) = evt["results"]  # the finished child, not a fabricated "unknown"
     assert entry["status"] == "completed" and entry["summary"] == "done: single background subagent"
+    assert entry["accepted"] is True
+    assert entry["verification"]["files_valid"] is True
+    assert entry["verification"]["checked_files"] == ["result.txt"]
+    assert entry["verification"]["verification_status"] == "passed"
     assert "1/1 child results were recorded" in evt["error"]
     assert "done: single background subagent" in format_process_notification(evt)
 

@@ -68,7 +68,46 @@ async def _build_profile_authority(runner, name, home, *, register):
             raise
         authority.store_reference = reference
     registry.replace(home, authority)
+    _bind_profile_orchestration_dispatcher(authority, profile_name=name)
     return authority
+
+
+def _bind_profile_orchestration_dispatcher(authority, *, profile_name):
+    """Bind the explicitly registered M2-D worker to its served Gateway profile.
+
+    Binding is inert: it creates no scheduler loop, claim, or dispatch. A one-shot dispatch
+    remains an explicit caller action through the authority's dispatcher.
+    """
+    if profile_name != "frontendbackend":
+        return None
+    repository = getattr(authority.persistence, "orchestration", None)
+    if repository is None:
+        return None
+    from agent.orchestration.contracts import WorkerProfileState
+
+    worker_profile_id = "m2d-gateway-managed"
+    profile_version = repository.get_worker_profile_version(worker_profile_id, 1)
+    if (
+        profile_version is None
+        or profile_version.profile.state is not WorkerProfileState.ENABLED
+    ):
+        return None
+
+    from gateway.session_orchestration_dispatch import GatewayOrchestrationScheduler
+
+    dispatcher = GatewayOrchestrationScheduler(
+        authority,
+        worker_profile_id=worker_profile_id,
+        enabled=True,
+    )
+    authority.orchestration_dispatcher = dispatcher
+    logger.info(
+        "M2-D Gateway dispatcher bound for profile %s with worker profile %s v%d; automatic dispatch remains off",
+        profile_name,
+        worker_profile_id,
+        profile_version.version,
+    )
+    return dispatcher
 
 
 def open_profile_store(runner, home):

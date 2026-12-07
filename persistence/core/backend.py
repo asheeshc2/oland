@@ -30,6 +30,7 @@ from ..housekeeping.maintenance import SessionMaintenance
 from ..housekeeping.profile_identity import ProfileIdentityRepository
 from ..housekeeping.state_meta import StateMetaRepository
 from ..workers.executions import WorkerExecutionRepository
+from ..orchestration.tasks import OrchestrationTaskRepository
 from .admin import AdminUnsupported, ProfileRepairAdmin, StoreAdmin
 from .aio import AwaitableStore
 from .capabilities import PersistenceCapabilities
@@ -66,6 +67,7 @@ class PersistenceStore(Protocol):
     hosted_room_policy: HostedRoomPolicyRepository
     hosted_room_attachments: HostedRoomAttachmentRepository
     worker_executions: WorkerExecutionRepository
+    orchestration: OrchestrationTaskRepository
     maintenance: SessionMaintenance
     state_meta: StateMetaRepository
     profile_identity: ProfileIdentityRepository

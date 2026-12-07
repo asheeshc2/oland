@@ -9,7 +9,7 @@ from __future__ import annotations
 import copy
 import logging
 import time
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("agent.conversation_compression")
@@ -109,17 +109,35 @@ def _capture_authoritative_cooldown_under_lease(
     return True, copy.deepcopy(durable_state)
 
 
-def _session_was_rotated_by_compression(session_db: Any, session_id: str, store: Any = None) -> bool:
-    """Return whether another path already rotated this compression parent (read through ``store``, the writer
-    handle beside ``session_db``, when given)."""
+def _compression_parent_status(
+    session_db: Any, session_id: str, store: Any = None,
+) -> Literal["live", "rotated", "unknown"]:
+    """Distinguish a live owner from a rotated parent and an unestablished owner.
+
+    Missing rows/readers and other end reasons cannot attest a live session. Reads
+    still raise to the caller's existing exception/logging boundary.
+    """
     if store is not None:
         record = store.sessions.get(session_id)
-        return bool(record and record.ended_at is not None and record.end_reason == "compression")
-    getter = getattr(type(session_db), "get_session", None)
-    if not callable(getter):
-        return False
-    session = getter(session_db, session_id)
-    return bool(session and session.get("ended_at") is not None and session.get("end_reason") == "compression")
+        if record is None:
+            return "unknown"
+        ended_at, end_reason = record.ended_at, record.end_reason
+    else:
+        getter = getattr(type(session_db), "get_session", None)
+        if not callable(getter):
+            return "unknown"
+        session = getter(session_db, session_id)
+        if not session or "ended_at" not in session:
+            return "unknown"
+        ended_at, end_reason = session.get("ended_at"), session.get("end_reason")
+    if ended_at is None:
+        return "live" if end_reason in (None, "") else "unknown"
+    return "rotated" if end_reason == "compression" else "unknown"
+
+
+def _session_was_rotated_by_compression(session_db: Any, session_id: str, store: Any = None) -> bool:
+    """Compatibility predicate; False alone does not establish a live owner."""
+    return _compression_parent_status(session_db, session_id, store) == "rotated"
 
 
 def _active_watermark(store: Any, session_db: Any, session_id: str) -> int:

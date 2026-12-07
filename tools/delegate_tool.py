@@ -916,21 +916,29 @@ DELEGATE_TASK_SCHEMA = {
                         ),
                         "verification": _p(
                             "object",
-                            "Optional declarative acceptance criteria for this task. 'expected_files' lists relative "
-                            "deliverable paths; 'checks' lists review instructions. These are validated as task "
-                            "metadata only; they are not automatically executed by the parent.",
+                            "Optional declarative acceptance criteria for this task. Put required deliverable paths "
+                            "in 'expected_files'. The parent automatically verifies these files against the child's "
+                            "workspace after execution. Natural-language requirements in 'context' alone do not "
+                            "activate file verification. 'checks' lists review guidance only; these checks are not "
+                            "automatically executed. Supply expected files or non-empty review checks. Omitted "
+                            "or empty checks add no review requirement; non-empty checks prevent automatic acceptance.",
                             properties={
                                 "expected_files": {
                                     "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": "Relative file paths expected as deliverables.",
+                                    "minItems": 1,
+                                    "items": {"type": "string", "pattern": r"\S"},
+                                    "description": "Optional, non-empty list of relative deliverable paths; no absolute paths or '..' components.",
                                 },
                                 "checks": {
                                     "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": "Review instructions; not shell commands and not auto-executed.",
+                                    "items": {"type": "string", "pattern": r"\S"},
+                                    "description": "Optional review instructions; [] is equivalent to omission. Not shell commands or auto-executed.",
                                 },
                             },
+                            anyOf=[
+                                {"required": ["expected_files"]},
+                                {"required": ["checks"], "properties": {"checks": {"minItems": 1}}},
+                            ],
                             additionalProperties=False,
                         ),
                         "group": _p(

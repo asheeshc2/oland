@@ -9,6 +9,7 @@ import threading
 from typing import Optional
 
 from agent.interrupt_compat import request_hard_interrupt
+from agent.route_verdicts import runtime_interrupt_mutation
 from tools.interrupt import request_yield as _request_yield
 from tools.interrupt import set_interrupt as _set_interrupt
 
@@ -193,12 +194,13 @@ class InterruptControlMixin:
             # A shutdown stop never relabels a user Stop already pending (the user's Stop wins): the turn
             # records the first cause, so it is not announced as interrupted by the restart. A pending
             # redirect (a mid-request correction) is not a Stop: the restart drops it and is the cause.
-            if not (tool_reason == _REASON_GATEWAY_SHUTDOWN and getattr(self, "_interrupt_requested", False)
-                    and getattr(self, "_tool_interrupt_reason", None) in USER_INTERRUPT_REASONS):
-                self._interrupt_message = message
-                self._tool_interrupt_reason = tool_interrupt_reason
-            self._interrupt_requested = True
-            self._turn_user_intervened = True
+            with runtime_interrupt_mutation(self):
+                if not (tool_reason == _REASON_GATEWAY_SHUTDOWN and getattr(self, "_interrupt_requested", False)
+                        and getattr(self, "_tool_interrupt_reason", None) in USER_INTERRUPT_REASONS):
+                    self._interrupt_message = message
+                    self._tool_interrupt_reason = tool_interrupt_reason
+                self._interrupt_requested = True
+                self._turn_user_intervened = True
             # The turn record and the log must agree on WHO asked for the stop (#112647).
             logger.info("Interrupt requested (%s): %s", "hard" if hard_cancel else "soft", tool_interrupt_reason)
             _hard_event = getattr(self, "_hard_interrupt_requested", None) if hard_cancel else None
@@ -366,12 +368,13 @@ class InterruptControlMixin:
             existing = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
             if self._interrupt_requested and not existing:
                 return False
-            self._pending_redirect = (
-                f"{existing}\n\n[Additional user correction]\n{cleaned}" if existing else cleaned
-            )
-            self._interrupt_requested = True
-            self._interrupt_message = None
-            self._turn_user_intervened = True
+            with runtime_interrupt_mutation(self):
+                self._pending_redirect = (
+                    f"{existing}\n\n[Additional user correction]\n{cleaned}" if existing else cleaned
+                )
+                self._interrupt_requested = True
+                self._interrupt_message = None
+                self._turn_user_intervened = True
 
         # Interrupt only the model request — no fan-out to tool workers / child agents as interrupt() does.
         _execution_thread_id = getattr(self, "_execution_thread_id", None)

@@ -46,6 +46,45 @@ async def test_private_control_peer_mints_profile_bound_ticket(tmp_path):
         await server.stop()
 
 
+def test_orchestration_dispatch_ticket_is_profile_bound_and_submit_only():
+    from gateway.runtime_bootstrap import TicketStore
+
+    store = TicketStore("gateway-instance", frozenset({"profile-a", "profile-b"}))
+    ticket = store.mint(
+        profile_id="profile-a",
+        subject="uid:owner",
+        purpose="orchestration-dispatch",
+        scope="profile",
+        refuse_restart_wait=True,
+    )
+
+    grant = store.redeem(
+        ticket, profile_id="profile-a", purpose="orchestration-dispatch"
+    )
+    assert grant["subject"] == "uid:owner"
+    assert grant["instance_id"] == "gateway-instance"
+    assert grant["profile_id"] == "profile-a"
+    assert grant["scope"] == "profile"
+    assert grant["capabilities"] == frozenset({"session:submit"})
+    with pytest.raises(PermissionError):
+        store.redeem(ticket, profile_id="profile-a", purpose="orchestration-dispatch")
+
+    other_profile = store.mint(
+        profile_id="profile-a",
+        subject="uid:owner",
+        purpose="orchestration-dispatch",
+    )
+    with pytest.raises(PermissionError):
+        store.redeem(other_profile, profile_id="profile-b", purpose="orchestration-dispatch")
+    with pytest.raises(PermissionError):
+        store.mint(
+            profile_id="profile-a",
+            subject="uid:owner",
+            purpose="orchestration-dispatch",
+            scope="host",
+        )
+
+
 def test_ticket_atomic_single_use_profile_purpose_expiry_and_capacity(monkeypatch):
     from gateway.runtime_bootstrap import TicketStore
     clock = [0.0]

@@ -35,6 +35,10 @@ import warnings
 from typing import List, Dict, Any, Optional, Callable
 from datetime import datetime
 from pathlib import Path
+from agent.route_verdicts import (
+    fail_runtime_evidence_transition, initialize_runtime_rejection_evidence,
+    observe_runtime_transition, runtime_session_mutation,
+)
 
 from agent.session_source import CLI_FAMILY_SOURCES, session_source_for
 from hermes_constants import get_hermes_home
@@ -155,13 +159,14 @@ def _quietly(fn: Callable, *args, **kwargs) -> None:
         pass
 
 
-def _call_engine_hook(engine: Any, hook: str, *args, **kwargs) -> None:
+def _call_engine_hook(engine: Any, hook: str, *args, _evidence_owner=None, **kwargs) -> None:
     """Invoke an optional context-engine lifecycle hook; failures are logged, never raised."""
     if not hasattr(engine, hook):
         return
     try:
         getattr(engine, hook)(*args, **kwargs)
     except Exception as exc:
+        fail_runtime_evidence_transition(_evidence_owner)
         logger.debug("context engine %s during transition: %s", hook, exc)
 
 
@@ -282,6 +287,7 @@ class AIAgent(
     ):
         """Forwarder — see ``agent.agent_init.init_agent`` (same keyword parameters, minus ``tool_delay``)."""
         init_kwargs = {k: v for k, v in locals().items() if k not in ("self", "tool_delay")}
+        initialize_runtime_rejection_evidence(self)
         if session_db is None and persistence is not None and not persistence.read_only:
             # A writer's storage interface handle passed alone is the agent's store as well.
             init_kwargs["session_db"] = persistence
@@ -381,9 +387,9 @@ class AIAgent(
         if not engine:
             return
         if old_session_id and previous_messages is not None:
-            _call_engine_hook(engine, "on_session_end", old_session_id, previous_messages)
+            _call_engine_hook(engine, "on_session_end", old_session_id, previous_messages, _evidence_owner=self)
         if reset_engine:
-            _call_engine_hook(engine, "on_session_reset")
+            _call_engine_hook(engine, "on_session_reset", _evidence_owner=self)
 
         should_start = bool(old_session_id or previous_messages is not None or carry_over_context or extra_context)
         target_session_id = new_session_id or getattr(self, "session_id", "") or ""
@@ -395,10 +401,11 @@ class AIAgent(
                 "conversation_id": getattr(self, "_gateway_session_key", None), **extra_context,
             }
             start_context = {k: v for k, v in start_context.items() if v not in (None, "")}
-            _call_engine_hook(engine, "on_session_start", target_session_id, **start_context)
+            _call_engine_hook(engine, "on_session_start", target_session_id, _evidence_owner=self, **start_context)
         if carry_over_context and old_session_id and target_session_id:
-            _call_engine_hook(engine, "carry_over_new_session_context", old_session_id, target_session_id)
+            _call_engine_hook(engine, "carry_over_new_session_context", old_session_id, target_session_id, _evidence_owner=self)
 
+    @observe_runtime_transition
     def reset_session_state(self, previous_messages: Optional[list] = None, old_session_id: Optional[str] = None,
                             carry_over_context: bool = False):
         """Reset session-scoped token/cost counters and compressor state for a fresh session.
@@ -418,7 +425,9 @@ class AIAgent(
                 setattr(self, counter, 0)
             # Monotonic, unlike the counters it accompanies: a reply to a request sent before this
             # reset (a cache keep-alive in flight) compares it to tell the old session from the new.
-            self._session_reset_epoch = getattr(self, "_session_reset_epoch", 0) + 1
+            # Lock order: existing warmer/totals lock -> observation lock, never the reverse.
+            with runtime_session_mutation(self):
+                self._session_reset_epoch = getattr(self, "_session_reset_epoch", 0) + 1
             self.session_estimated_cost_usd = 0.0
         self.session_cost_status = "unknown"
         self.session_cost_source = "none"
@@ -458,6 +467,7 @@ class AIAgent(
                                           target_session_id, **context_engine_persistence(
                                               engine.bind_session_state, getattr(self, "persistence", None)))
             except Exception as exc:
+                fail_runtime_evidence_transition(self)
                 logger.debug("context engine bind_session_state during reset: %s", exc)
 
     @staticmethod

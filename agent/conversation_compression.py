@@ -27,6 +27,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
+from agent.route_verdicts import (
+    fail_runtime_evidence_transition,
+    runtime_evidence_failure_guard,
+    observe_runtime_transition,
+    runtime_evidence_transition,
+    runtime_session_mutation,
+)
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
 from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import CompactionProgressText, automatic_compaction_status_message, sanitize_memory_context
@@ -47,7 +54,7 @@ from session_rules.session_ids import new_session_id as mint_session_id
 from agent.conversation_compression_watermark import held_archive_watermark
 from agent.conversation_compression_store import (
     _active_watermark, _capture_authoritative_cooldown_under_lease, _parent_deliberately_ended, _read_conversation,
-    _reopen_orphaned_parent, _rollback_durable_cooldown, _session_was_rotated_by_compression,
+    _reopen_orphaned_parent, _rollback_durable_cooldown, _compression_parent_status,
 )
 
 logger = logging.getLogger(__name__)
@@ -1510,9 +1517,26 @@ def close_context_engine_session_db(agent):
         plugin_db.close()
 
 
+@dataclasses.dataclass(frozen=True)
+class _AdoptionOutcome:
+    status: Literal["missing", "failed", "adopted"]
+    messages: Optional[list[dict[str, Any]]] = None
+
+
 def _adopt_live_compression_child(
-    agent: Any, session_db: Any, parent_session_id: str, store: Any = None
+    agent: Any, session_db: Any, parent_session_id: str, store: Any = None,
 ) -> Optional[list[dict[str, Any]]]:
+    """A standalone adoption owns its transition; an unresolved result is a failure."""
+    with runtime_evidence_transition(agent) as transition:
+        outcome = _attempt_compression_child_adoption(agent, session_db, parent_session_id, store)
+        if outcome.status == "adopted":
+            transition.complete(True, reestablished=False)
+        return outcome.messages
+
+
+def _attempt_compression_child_adoption(
+    agent: Any, session_db: Any, parent_session_id: str, store: Any = None,
+) -> _AdoptionOutcome:
     """Move a stale compression contender onto the live continuation tip.
     Resolve and load first, then mutate the agent, so ambiguous lineage or an unreadable handoff fails closed.
     Uses the transitive ``get_compression_tip`` walk; a tip is adopted only while its row is still live.
@@ -1538,23 +1562,29 @@ def _adopt_live_compression_child(
         row_getter = getattr(type(session_db), "get_session", None)
         loader = getattr(type(session_db), "get_messages_as_conversation", None)
         if not callable(resolver) or not callable(row_getter) or not callable(loader):
-            return None
+            return _AdoptionOutcome("failed")
     tip = resolver(session_db, parent_session_id)
-    if not tip or str(tip) == str(parent_session_id):
-        return None
+    if tip is None:
+        return _AdoptionOutcome("missing")
+    if not isinstance(tip, str) or not tip:
+        return _AdoptionOutcome("failed")
+    if tip == parent_session_id:
+        # Only a missing continuation can become pending once the caller checks the holder.
+        return _AdoptionOutcome("missing")
     child_session_id = str(tip)
     child = row_getter(session_db, child_session_id)
     if not isinstance(child, dict) or child.get("ended_at") is not None:
-        return None
+        return _AdoptionOutcome("failed")
     recovered = loader(session_db, child_session_id)
     if not (isinstance(recovered, list) and recovered):
-        return None
+        return _AdoptionOutcome("failed")
     # Revalidate after loading: the tip may have rotated or a competing
     # continuation may have appeared between the two DB reads.
     confirmed = resolver(session_db, parent_session_id)
     if not confirmed or str(confirmed) != child_session_id:
-        return None
-    agent.session_id = child_session_id
+        return _AdoptionOutcome("failed")
+    with runtime_session_mutation(agent):
+        agent.session_id = child_session_id
     _rebind_session_context(child_session_id)
     _hand_off_metrics_segment(parent_session_id, child_session_id)
     agent._session_db_created = True
@@ -1571,7 +1601,7 @@ def _adopt_live_compression_child(
     agent._flushed_db_message_ids = {id(message) for message in recovered if isinstance(message, dict)}
     on_session_start = getattr(agent.context_compressor, "on_session_start", None)
     if callable(on_session_start):
-        with _swallow('context engine compression-child adoption failed: %s'):
+        with _swallow('context engine compression-child adoption failed: %s'), runtime_evidence_failure_guard(agent):
             on_session_start(
                 child_session_id, boundary_reason="compression", old_session_id=parent_session_id,
                 session_db=context_engine_session_db(agent, session_db),
@@ -1582,15 +1612,20 @@ def _adopt_live_compression_child(
     else:
         bind_state = getattr(agent.context_compressor, "bind_session_state", None)
         if callable(bind_state):
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(Exception), runtime_evidence_failure_guard(agent):
                 bind_state(session_db=context_engine_session_db(agent, session_db), session_id=child_session_id,
                            **context_engine_persistence(bind_state, store))
-    with _swallow('memory manager compression-child adoption failed: %s'):
+    with _swallow('memory manager compression-child adoption failed: %s'), runtime_evidence_failure_guard(agent):
         if agent._memory_manager:
             agent._memory_manager.on_session_switch(
                 child_session_id, parent_session_id=parent_session_id, reset=False, reason="compression"
             )
-    return recovered
+    task_id = getattr(agent, "_current_task_id", None) or "default"
+    with contextlib.suppress(Exception):
+        _reset_read_dedup_caches(task_id, session_id=child_session_id)
+    with contextlib.suppress(Exception):
+        agent._tool_guardrails.reset_read_progress_after_context_boundary()
+    return _AdoptionOutcome("adopted", recovered)
 
 
 def recover_rotated_compression_session(agent: Any) -> Optional[list[dict[str, Any]]]:
@@ -1599,34 +1634,41 @@ def recover_rotated_compression_session(agent: Any) -> Optional[list[dict[str, A
     session_id = getattr(agent, "session_id", None) or ""
     if session_db is None or not session_id:
         return None
-    from agent.agent_init_session import agent_interface
-    store = agent_interface(agent)
-    try:
-        if not _session_was_rotated_by_compression(session_db, session_id, store):
+    # Ownership reads and pending observations belong to one logical recovery.
+    with runtime_evidence_transition(agent) as transition:
+        from agent.agent_init_session import agent_interface
+        store = agent_interface(agent)
+        try:
+            parent_status = _compression_parent_status(session_db, session_id, store)
+            if parent_status != "rotated":
+                transition.complete(parent_status == "live", reestablished=False)
+                return None
+            # Rotation holds the parent lease until the child handoff is durable; wait
+            # briefly rather than observe the parent-ended/child-empty intermediate state.
+            holder_getter = getattr(session_db, "get_compression_lock_holder", None)
+            for attempt in range(21):
+                outcome = _attempt_compression_child_adoption(agent, session_db, session_id, store)
+                if outcome.status == "adopted":
+                    transition.complete(True, reestablished=False)
+                    return outcome.messages
+                if outcome.status == "failed":
+                    fail_runtime_evidence_transition(agent)
+                if store is not None:
+                    holder = store.coordination.get_compression_lock_holder(session_id=session_id)
+                else:
+                    holder = holder_getter(session_id) if callable(holder_getter) else None
+                if not holder:
+                    _reopen_orphaned_parent(session_db, session_id, store)
+                    return None
+                if attempt == 20:
+                    return None
+                time.sleep(0.05)
             return None
-        # Rotation holds the parent lease until the child handoff is durable; wait
-        # briefly rather than observe the parent-ended/child-empty intermediate state.
-        holder_getter = getattr(session_db, "get_compression_lock_holder", None)
-        for attempt in range(21):
-            recovered = _adopt_live_compression_child(agent, session_db, session_id, store)
-            if recovered is not None:
-                return recovered
-            if store is not None:
-                holder = store.coordination.get_compression_lock_holder(session_id=session_id)
-            else:
-                holder = holder_getter(session_id) if callable(holder_getter) else None
-            if not holder:
-                _reopen_orphaned_parent(session_db, session_id, store)
-                return None
-            if attempt == 20:
-                return None
-            time.sleep(0.05)
-        return None
-    except Exception as exc:
-        logger.warning(
-            "compression session recovery failed for session=%s (%s: %s)", session_id, error_type_name(exc), exc
-        )
-        return None
+        except Exception as exc:
+            logger.warning(
+                "compression session recovery failed for session=%s (%s: %s)", session_id, error_type_name(exc), exc
+            )
+            return None
 
 
 def _compression_lock_holder(agent: Any) -> str:
@@ -2741,36 +2783,39 @@ def _adopt_if_parent_rotated(
     None to proceed. Each returning exit logs its own attempt record."""
     if lease.db is None or not lease.sid:
         return None
-    try:
-        _parent_already_rotated = _session_was_rotated_by_compression(lease.db, lease.sid, lease.store)
-    except Exception as _session_err:
-        logger.warning(
-            "compression session ownership lookup failed for session=%s (%s: %s) - skipping compression this cycle",
-            lease.sid, error_type_name(_session_err), _session_err,
-        )
+    with runtime_evidence_transition(agent) as transition:
+        try:
+            parent_status = _compression_parent_status(lease.db, lease.sid, lease.store)
+        except Exception as _session_err:
+            logger.warning(
+                "compression session ownership lookup failed for session=%s (%s: %s) - skipping compression this cycle",
+                lease.sid, error_type_name(_session_err), _session_err,
+            )
+            lease.release()
+            _emit_bypassed_attempt_telemetry(
+                agent, attempt.started_at, commit_status="aborted", failure_class="session_ownership_unreadable",
+                approx_tokens=approx_tokens, attempt_seed=attempt.seed,
+            )
+            return messages, _existing_system_prompt(agent, system_message)
+        if parent_status != "rotated":
+            transition.complete(parent_status == "live", reestablished=False)
+            return None
+        recovered_messages = _adopt_live_compression_child(agent, lease.db, lease.sid, lease.store)
         lease.release()
         _emit_bypassed_attempt_telemetry(
-            agent, attempt.started_at, commit_status="aborted", failure_class="session_ownership_unreadable",
+            agent, attempt.started_at, commit_status="skipped", failure_class="session_ownership_lost",
             approx_tokens=approx_tokens, attempt_seed=attempt.seed,
         )
-        return messages, _existing_system_prompt(agent, system_message)
-    if not _parent_already_rotated:
-        return None
-    recovered_messages = _adopt_live_compression_child(agent, lease.db, lease.sid, lease.store)
-    lease.release()
-    _emit_bypassed_attempt_telemetry(
-        agent, attempt.started_at, commit_status="skipped", failure_class="session_ownership_lost",
-        approx_tokens=approx_tokens, attempt_seed=attempt.seed,
-    )
-    _existing_sp = _existing_system_prompt(agent, system_message)
-    if recovered_messages is not None:
-        logger.warning("compression recovery: stale session=%s adopted live child=%s", lease.sid, agent.session_id)
-        return recovered_messages, _existing_sp
-    logger.warning(
-        "compression skipped: session=%s was already rotated by "
-        "another compression path, but no unique live child could be adopted", lease.sid,
-    )
-    return messages, _existing_sp
+        _existing_sp = _existing_system_prompt(agent, system_message)
+        if recovered_messages is not None:
+            logger.warning("compression recovery: stale session=%s adopted live child=%s", lease.sid, agent.session_id)
+            transition.complete(True, reestablished=False)
+            return recovered_messages, _existing_sp
+        logger.warning(
+            "compression skipped: session=%s was already rotated by "
+            "another compression path, but no unique live child could be adopted", lease.sid,
+        )
+        return messages, _existing_sp
 
 
 def _adopt_grown_durable_parent(agent: Any, lease: _CompressionLease, messages: list) -> Optional[list]:
@@ -3145,7 +3190,7 @@ def _carry_session_state_to_child(agent: Any, old_session_id: str, old_title: An
     # /goal, /heartbeat, /loop: carried locally, or atomically by the owner on a RuntimeSessionStore.
     from agent.compression_automation import carry_compression_automation
     carry_compression_automation(agent, old_session_id)
-    with _swallow('Could not carry rejected thinking on compression: %s'):
+    with _swallow('Could not carry rejected thinking on compression: %s'), runtime_evidence_failure_guard(agent):
         from agent.anthropic_thinking_replay import carry_rejected_thinking_to_session
         carry_rejected_thinking_to_session(agent, old_session_id)
     if not old_title:
@@ -3154,17 +3199,18 @@ def _carry_session_state_to_child(agent: Any, old_session_id: str, old_title: An
     store = agent_interface(agent)
     sessions = store.sessions if store is not None else None
     _src = None
-    with _swallow('Could not read title provenance: %s'):
+    with _swallow('Could not read title provenance: %s'), runtime_evidence_failure_guard(agent):
         _src = (sessions.get_title_source(old_session_id) if sessions is not None
                 else agent._session_db.get_session_title_source(old_session_id))
     try:
-        (sessions.set_title if sessions is not None else agent._session_db.set_session_title)(agent.session_id, old_title)
+        with runtime_evidence_failure_guard(agent):
+            (sessions.set_title if sessions is not None else agent._session_db.set_session_title)(agent.session_id, old_title)
     except Exception as e:
         logger.debug("Could not propagate title on compression: %s", e)
         return
     # Setting the title records "user"; restore the original authority.
     if _src is not None:
-        with _swallow('Could not propagate title provenance: %s'):
+        with _swallow('Could not propagate title provenance: %s'), runtime_evidence_failure_guard(agent):
             (sessions.set_title_source if sessions is not None
              else agent._session_db.set_session_title_source)(agent.session_id, _src)
 
@@ -3188,6 +3234,7 @@ def _compression_child_source(agent: Any, parent_session_id: str) -> str:
     return session_source_for(getattr(agent, "platform", None))
 
 
+@observe_runtime_transition
 def _publish_rotated_compaction(
     agent: Any, messages: list, compressed: list, *, new_system_prompt: str, lease: _CompressionLease,
     old_session_id: str, compressed_user_turn_outcome: str,
@@ -3213,8 +3260,10 @@ def _publish_rotated_compaction(
     _foreign_tail_ceiling = None
     with contextlib.suppress(Exception):
         _foreign_tail_ceiling = _active_watermark(store, agent._session_db, agent.session_id)
-    with contextlib.suppress(Exception):  # best-effort — don't block compression on a flush error
-        agent._flush_messages_to_session_db(messages, conversation_history=persisted_history)
+    # Preserve best-effort compression, but do not treat a failed flush as a clean evidence transition.
+    with contextlib.suppress(Exception), runtime_evidence_failure_guard(agent):
+        if agent._flush_messages_to_session_db(messages, conversation_history=persisted_history) is False:
+            fail_runtime_evidence_transition(agent)
     # Publish closure + child + handoff in one transaction so no reader sees an empty child. Child stays on the
     # parent's profile ("default" persists as NULL) and keeps a live /yolo; publish COALESCEs from the parent row.
     _profile_for_child = None
@@ -3266,7 +3315,8 @@ def _publish_rotated_compaction(
     for _handoff_message in compressed:
         if isinstance(_handoff_message, dict):
             _handoff_message[_DB_PERSISTED_MARKER] = True
-    agent.session_id = new_session_id
+    with runtime_session_mutation(agent):
+        agent.session_id = new_session_id
     agent._db_flush_scan_prefix = None
     _rebind_session_context(agent.session_id)
     agent._session_db_created = True
@@ -3321,7 +3371,7 @@ def _finish_compaction_boundary(
     agent: Any, compressed: list, *, new_system_prompt: str, old_session_id: Optional[str], in_place: bool,
     compacted_in_place: bool, session_commit_succeeded: bool, defer_context_engine_notification: bool,
     compression_made_progress: bool, compression_used_fallback: bool, compression_feasibility_skip: bool,
-    task_id: str,
+    task_id: str, context_rewritten: bool,
 ) -> int:
     """Post-commit bookkeeping: notify engines/providers/hooks, re-arm usage tracking.
     Returns the rough post-compression token estimate (diagnostics only)."""
@@ -3410,6 +3460,9 @@ def _finish_compaction_boundary(
         else:
             compressor._verify_compaction_cleared_threshold = True
     _reset_read_dedup_caches(task_id, session_id=agent.session_id or "")
+    if context_rewritten:
+        with contextlib.suppress(Exception):
+            agent._tool_guardrails.reset_read_progress_after_context_boundary()
     return _compressed_est
 
 
@@ -3503,6 +3556,7 @@ class _CommitOutcome:
     session_commit_succeeded: bool = False
     compacted_in_place: bool = False
     made_progress: bool = False
+    context_rewritten: bool = False
 
 
 def _held_watermark(agent: Any, watermark: Optional[int], messages: list, verbatim_tail: Optional[list]) -> Optional[int]:
@@ -3544,6 +3598,7 @@ def _commit_compaction(
     """
     session_commit_succeeded = False
     compacted_in_place = False
+    context_rewritten = False
     commit_started_at = time.monotonic()
     split_status = "not_applicable"
     old_session_id: Optional[str] = None  # bound only once rotation begins
@@ -3621,6 +3676,7 @@ def _commit_compaction(
                 )
                 compressed = persisted
                 split_status = "in_place_committed"
+                context_rewritten = True
                 # compress() returned marker-swept copies; stamp them as persisted or the next
                 # flush re-INSERTs the whole compacted transcript, doubling the live set. Reset
                 # the flush identity set so next turn diffs against the COMPACTED transcript.
@@ -3659,6 +3715,7 @@ def _commit_compaction(
                     agent, messages, compressed, new_system_prompt=new_system_prompt, lease=lease,
                     old_session_id=old_session_id, compressed_user_turn_outcome=compressed_user_turn_outcome,
                 )
+                context_rewritten = True
                 if verbatim_tail:
                     stamp_db_persisted_markers(verbatim_tail)
                 split_status = "rotated_committed"
@@ -3666,6 +3723,9 @@ def _commit_compaction(
                 agent._flushed_db_message_session_id = agent.session_id
             session_commit_succeeded = True
         except Exception as e:
+            # Publication may have re-pointed the agent before later bookkeeping raised.
+            if not in_place and old_session_id and agent.session_id != old_session_id:
+                context_rewritten = True
             # Rotation: atomic publication failed (including lease loss) — keep the parent live and discard the stale
             # compacted snapshot. In-place: archive_and_compact is atomic so old rows stay active, but marker-swept
             # `compressed` would re-INSERT on top of them (doubling each try); gate on split_status (set right after
@@ -3697,6 +3757,7 @@ def _commit_compaction(
                 # needed).
                 messages[:] = copy.deepcopy(messages_before_compression)
                 compressed = messages
+                context_rewritten = False
                 made_progress = False
                 _restore_prune_rearm_tokens(agent.context_compressor, attempt.snapshot)
             split_status = "aborted" if old_session_id is None and not in_place else "failed_not_indexed"
@@ -3719,7 +3780,7 @@ def _commit_compaction(
     return _CommitOutcome(
         compressed=compressed, commit_started_at=commit_started_at, old_session_id=old_session_id,
         split_status=split_status, session_commit_succeeded=session_commit_succeeded,
-        compacted_in_place=compacted_in_place, made_progress=made_progress,
+        compacted_in_place=compacted_in_place, made_progress=made_progress, context_rewritten=context_rewritten,
     )
 
 
@@ -4177,6 +4238,7 @@ def compress_context(
             defer_context_engine_notification=defer_context_engine_notification,
             compression_made_progress=commit.made_progress, compression_used_fallback=_compression_used_fallback,
             compression_feasibility_skip=_compression_feasibility_skip, task_id=task_id,
+            context_rewritten=commit.context_rewritten or commit.compacted_in_place or compressed is not messages,
         )
         logger.info(
             "context compression done: session=%s messages=%d->%d rough_tokens=~%s awaiting_real_usage=true",

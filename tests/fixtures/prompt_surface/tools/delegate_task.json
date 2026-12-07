@@ -46,6 +46,48 @@
               "properties": {},
               "required": [],
               "type": "object"
+            },
+            "verification": {
+              "additionalProperties": false,
+              "anyOf": [
+                {
+                  "required": [
+                    "expected_files"
+                  ]
+                },
+                {
+                  "properties": {
+                    "checks": {
+                      "minItems": 1
+                    }
+                  },
+                  "required": [
+                    "checks"
+                  ]
+                }
+              ],
+              "description": "Optional declarative acceptance criteria for this task. Put required deliverable paths in 'expected_files'. The parent automatically verifies these files against the child's workspace after execution. Natural-language requirements in 'context' alone do not activate file verification. 'checks' lists review guidance only; these checks are not automatically executed. Supply expected files or non-empty review checks. Omitted or empty checks add no review requirement; non-empty checks prevent automatic acceptance.",
+              "properties": {
+                "checks": {
+                  "description": "Optional review instructions; [] is equivalent to omission. Not shell commands or auto-executed.",
+                  "items": {
+                    "pattern": "\\S",
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "expected_files": {
+                  "description": "Optional, non-empty list of relative deliverable paths; no absolute paths or '..' components.",
+                  "items": {
+                    "pattern": "\\S",
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "required": [],
+              "type": "object"
             }
           },
           "required": [

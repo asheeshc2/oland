@@ -1,6 +1,6 @@
 """Backend-neutral persistence contracts for Hermes.
 
-This package defines what the application is allowed to ask persistence to do: identity primitives, the profile scope, an error taxonomy, capability declarations, and (in sibling capability modules) the 22 repository protocols a store handle carries as named attributes, among 34 ``Protocol`` classes, with their typed domain records. It never imports a database driver, SQL type, or backend package; backends implement these contracts elsewhere.
+This package defines what the application is allowed to ask persistence to do: identity primitives, the profile scope, an error taxonomy, capability declarations, and (in sibling capability modules) the 23 repository protocols a store handle carries as named attributes, among 35 ``Protocol`` classes, with their typed domain records. It never imports a database driver, SQL type, or backend package; backends implement these contracts elsewhere.
 
 Core surface: identifiers, paging, JSON value shape, scope, errors, capabilities, timestamp and visibility conventions. Contract folders import ``persistence.core``; ``conversation`` also imports ``authority``, ``gateway`` imports ``conversation``, and ``workers`` imports ``authority`` and ``conversation``.
 

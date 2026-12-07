@@ -665,12 +665,27 @@ class SessionAuthority:
         current = self.logical_owner(entry.session_id) if entry is not None else session_id
         return current if current in self.sessions else session_id
 
-    def _admitted(self, ref, event, row):
+    async def _observe_orchestration(self, operation, callback, admission_id, **kwargs):
+        """Best-effort observer over the authoritative admission ledger; never blocks its outcome."""
+        try:
+            store = authority_persistence(self)
+            record = await asyncio.to_thread(store.admissions.get, admission_id=admission_id)
+            if record is None:
+                return
+            from persistence.sqlite._orchestration_bridge import best_effort
+            await asyncio.to_thread(best_effort, operation, callback, store.orchestration, record, **kwargs)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Module 1 correlation failed during %s", operation)
+
+    async def _admitted(self, ref, event, row):
         if event is not None:
             event._gateway_accepted = True
             if row['status'] == 'queued' and (committed := getattr(event, '_on_commit', None)) is not None:
                 committed()  # a queued slash command's ack follows its commit (``_queue_command_turn``)
             mark_producer_admission(self, event, row)
+        from persistence.sqlite._orchestration_bridge import ensure_admission_task
+        await self._observe_orchestration("admission", ensure_admission_task, row["admission_id"])
         self._publish_pending(ref)
         return self._receipt(row)
 
@@ -816,7 +831,11 @@ class SessionAuthority:
 
     async def receipt(self, actor, ref, admission_id):
         self.authorize(actor, ref, 'session:submit')
-        row = admission_row(authority_persistence(self).admissions.get(admission_id=admission_id))
+        # The admission ledger read can wait on SQLite's writer/reader pool. Never park the
+        # owner event loop on that wait: worker receipt RPCs and liveness probes share this loop.
+        store = authority_persistence(self)
+        record = await asyncio.to_thread(store.admissions.get, admission_id=admission_id)
+        row = admission_row(record)
         if row is None or row['target_session_id'] != ref.session_id:
             raise AuthorityRefusal('not_found')
         from gateway.owner_identity import same_owner
@@ -867,6 +886,9 @@ class SessionAuthority:
         except AuthorityRefusal:
             self.cancel_obligations.discard(admission_id)  # a definite refusal: nothing committed
             raise
+        if (row['status'], row['outcome']) == ('terminal', 'cancelled'):
+            from persistence.sqlite._orchestration_bridge import observe_terminal
+            await self._observe_orchestration("cancellation", observe_terminal, admission_id, outcome="cancelled")
         if (row['status'], row['outcome']) == ('terminal', 'cancelled') and admission_id in self.cancel_obligations:
             self._settle_cancelled(ref, admission_id)
         else:
@@ -940,6 +962,10 @@ class SessionAuthority:
 
     async def _resolved_unknown(self, ref, admission_id, prepared, captured, record):
         row = admission_row(record)
+        from persistence.sqlite._orchestration_bridge import observe_terminal
+        outcome = {"completed": "completed", "failed": "failed", "interrupted": "interrupted"}.get(row.get("outcome"))
+        if outcome is not None:
+            await self._observe_orchestration("unknown resolution", observe_terminal, admission_id, outcome=outcome)
         self.pending_results.pop(admission_id, None)
         # A resolution racing recovery leaves publication, delivery and collection to the drain. A
         # conversation idle retirement let go between the commit and this follow-up has no drain:
@@ -1215,21 +1241,25 @@ class SessionAuthority:
                         while True:  # every second, for as long as the handover's join waits for this task
                             try:
                                 await asyncio.to_thread(returned)
+                                from persistence.sqlite._orchestration_bridge import observe_claim_returned
+                                await self._observe_orchestration("claim returned to queue", observe_claim_returned,
+                                                                  claimed.admission_id)
                                 break
                             except STORE_FAILURES:
                                 await asyncio.sleep(1.0)
                         raise
-                return self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
+                return await self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
             row = await tracked_write(self, lambda: store.admissions.claim(
                 epoch=self.epoch, session_id=ref.session_id, gate=self.gate_refusal(), head=head), then=stamp)
             # Input scheduled while this claim's transaction ran may postdate its read: re-read
             # instead of letting the drain exit idle over a committed admission.
             return (False if row is None and live.rescan else row), first
 
-    def _stamp_claim(self, ref, live, row):
-        """The claim's execution stamp, in the same tracked task as its commit: no observer (or
-        retirement's join) ever sees a committed claim that no execution stamp names."""
+    async def _stamp_claim(self, ref, live, row):
+        """The claim's execution stamp, in the same tracked task as its commit."""
         if row:  # None or False (the head changed under the write) claimed nothing
+            from persistence.sqlite._orchestration_bridge import observe_claim
+            await self._observe_orchestration("claim", observe_claim, row["admission_id"])
             with live.event_stream.lock:
                 live.event_stream.execution = {
                     'authority_epoch': self.epoch, 'execution_generation': row['generation'],
@@ -1267,6 +1297,9 @@ class SessionAuthority:
         if (row.status, row.outcome) != ('terminal', 'cancelled'):
             self.cancel_obligations.discard(admission_id)
             return False
+        from persistence.sqlite._orchestration_bridge import observe_terminal
+        await self._observe_orchestration("refused admission cancellation", observe_terminal,
+                                          admission_id, outcome="cancelled")
         if admission_id in self.cancel_obligations:
             waiter = self.waiters.pop(admission_id, None)
             if waiter is not None and not waiter.done():
@@ -1533,6 +1566,8 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     epoch = await asyncio.to_thread(persistence.runtime.begin_epoch, instance_id=instance_id)
     # Hot-serve builds a profile while the loop serves the others: both writes stay off it.
     await asyncio.to_thread(persistence.admissions.recover, epoch=epoch)
+    from gateway.session_orchestration_recovery import reconcile_unknown_admissions
+    await asyncio.to_thread(reconcile_unknown_admissions, persistence)
     # A lost automation turn has nobody to resolve it: it settles interrupted before any FIFO runs.
     from gateway.session_unattended_unknown import settle_recovered_unattended
     await asyncio.to_thread(settle_recovered_unattended, persistence, epoch)

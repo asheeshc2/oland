@@ -37,7 +37,8 @@ KEPT_ON_LOOP = {
 # The hot paths: a running cron job's poll (every <= 2 s per job) and the FIFO claim's reads (every
 # turn). Their direct reads (the innermost caller of the store) must never be on the loop again.
 MOVED_OFF_LOOP = {('gateway/session_cron.py', 'operation'), ('gateway/session_cron.py', '_read_admission'),
-                  ('gateway/session_authority.py', '_claim_next'), ('gateway/session_results.py', 'admission_result')}
+                  ('gateway/session_authority.py', '_claim_next'), ('gateway/session_authority.py', 'receipt'),
+                  ('gateway/session_controls.py', 'cancel'), ('gateway/session_results.py', 'admission_result')}
 HOT_READS = {('persistence/sqlite/authority/_admission_store.py', 'get_session_admission'),
              ('persistence/sqlite/authority/_admission_store.py', 'list_session_admissions'),
              ('gateway/session_results.py', 'admission_result')}
@@ -57,6 +58,123 @@ def _site(record):
     root = os.path.dirname(os.path.abspath(guard.__file__)) + os.sep
     path = record['site'].rsplit(':', 1)[0]
     return path.removeprefix(root), record['function']
+
+
+@pytest.mark.asyncio
+async def test_session_receipt_sqlite_read_does_not_block_owner_event_loop(monkeypatch):
+    """A contended admission read must not stall worker receipts or the Gateway liveness loop."""
+    import time
+    from types import SimpleNamespace
+
+    from gateway import session_authority
+
+    row = {"target_session_id": "session-1", "principal_id": "owner", "status": "queued"}
+
+    def slow_get(*, admission_id):
+        assert admission_id == "admission-1"
+        time.sleep(0.2)
+        return row
+
+    store = SimpleNamespace(admissions=SimpleNamespace(get=slow_get))
+    monkeypatch.setattr(session_authority, "authority_persistence", lambda _authority: store)
+    monkeypatch.setattr(session_authority, "admission_row", lambda record: record)
+    live = SimpleNamespace(
+        settling={},
+        event_stream=SimpleNamespace(lock=threading.RLock()),
+    )
+    authority = SimpleNamespace(
+        authorize=lambda *_args: None,
+        sessions={"session-1": live},
+        _receipt=lambda value: value,
+    )
+    actor = SimpleNamespace(subject="owner", capabilities=frozenset({"session:control"}))
+    ref = SimpleNamespace(session_id="session-1")
+
+    task = asyncio.create_task(
+        session_authority.SessionAuthority.receipt(authority, actor, ref, "admission-1")
+    )
+    started = time.monotonic()
+    await asyncio.wait_for(asyncio.sleep(0.01), timeout=0.1)
+    assert time.monotonic() - started < 0.15
+    assert await task == row
+
+
+@pytest.mark.asyncio
+async def test_ws_receipt_result_read_does_not_block_owner_event_loop(monkeypatch):
+    """The optional terminal-result projection is a SQLite read too; keep it off the loop."""
+    import time
+    from types import SimpleNamespace
+
+    import gateway.session_controls as controls
+    from gateway import session_results
+
+    receipt = SimpleNamespace(status="terminal", admission_id="admission-1")
+
+    class _Authority:
+        async def receipt(self, _actor, _ref, _admission_id):
+            return receipt
+
+    def slow_result(_store, admission_id):
+        assert admission_id == "admission-1"
+        time.sleep(0.2)
+        return {"result": {"final_response": "done"}, "usage": {"input_tokens": 7}}
+
+    monkeypatch.setattr(controls, "asdict", lambda value: {"status": value.status})
+    monkeypatch.setattr(controls, "authority_persistence", lambda _authority: object())
+    monkeypatch.setattr(session_results, "admission_result", slow_result)
+    connection = SimpleNamespace(authority=_Authority(), actor=object())
+
+    task = asyncio.create_task(
+        controls.AuthorityConnection.receipt(
+            connection, object(), {"admission_id": "admission-1", "include_result": True}
+        )
+    )
+    started = time.monotonic()
+    await asyncio.wait_for(asyncio.sleep(0.01), timeout=0.1)
+    assert time.monotonic() - started < 0.15
+    result = await task
+    assert result["result"] == {"final_response": "done"}
+    assert result["usage"] == {"input_tokens": 7}
+
+
+@pytest.mark.asyncio
+async def test_ws_cancel_status_recheck_does_not_block_owner_event_loop(monkeypatch):
+    """The post-receipt started-row check must not block the Gateway loop either."""
+    import time
+    from types import SimpleNamespace
+
+    import gateway.session_controls as controls
+
+    receipt = SimpleNamespace(status="started", admission_id="admission-1", execution_generation=3)
+    current = SimpleNamespace(status="started")
+
+    class _Authority:
+        async def receipt(self, _actor, _ref, _admission_id):
+            return receipt
+
+    def slow_get(*, admission_id):
+        assert admission_id == "admission-1"
+        time.sleep(0.2)
+        return current
+
+    async def interrupt(_ref, _params):
+        return None
+
+    monkeypatch.setattr(controls, "asdict", lambda value: {"status": value.status})
+    monkeypatch.setattr(
+        controls,
+        "authority_persistence",
+        lambda _authority: SimpleNamespace(admissions=SimpleNamespace(get=slow_get)),
+    )
+    connection = SimpleNamespace(authority=_Authority(), actor=object(), interrupt=interrupt)
+
+    task = asyncio.create_task(
+        controls.AuthorityConnection.cancel(connection, object(), {"admission_id": "admission-1"})
+    )
+    started = time.monotonic()
+    await asyncio.wait_for(asyncio.sleep(0.01), timeout=0.1)
+    assert time.monotonic() - started < 0.15
+    assert await task == {"status": "started"}
 
 
 def test_guard_is_inert_until_installed(tmp_path):
