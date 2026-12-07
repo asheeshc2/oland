@@ -310,3 +310,20 @@ The repository implementation uses a dedicated immutable, profile-local `orchest
 - Environment caveat: tests used the repository development virtual environment, Python 3.14.7, not the PM-selected Python 3.14.9 runtime. This is strong isolated regression evidence, not runtime-parity or production acceptance.
 - Ruff lint, Ruff format check, Python compilation, and `git diff --check` passed in the detached worktree. Worktree was clean after removing the temporary test copy.
 - Production readiness remains **BLOCKED** pending exact runtime parity verification, production database backup-copy rehearsal, explicit rollback rehearsal, and separate production approval. Automatic retry/replay remains disabled.
+
+
+## 33. Post-remediation Python 3.14.9 runtime-parity regression (2026-12-07)
+
+- Re-ran the post-remediation M2-D acceptance selection with the active Hermes runtime's exact CPython **3.14.9** interpreter. Runtime package imports resolve from the PM-managed Hermes environment; pytest/pytest-asyncio tooling was exposed from the separate repository development environment through a disposable test venv. The active Hermes runtime and PM environment were not modified.
+- Test execution used isolated HOME, HERMES_HOME, XDG, and TMP directories under `/dev/shm`; the live profile, production database, Gateway, and scheduler were not used by the tests.
+- The two real-Gateway subprocess test modules (managed-worker launch and lineage) received the test-only `HERMES_DISABLE_LAZY_INSTALLS=1` environment flag to prevent unrelated source-update dependency provisioning during test startup. This flag is explicitly supported by the launch path; test source files were restored byte-for-byte after the runs. No product source was patched.
+- The 122-test M2-D regression selection passed module-by-module with bounded timeouts:
+  - orchestration contracts/dispatch: 40 passed;
+  - SQLite orchestration, dependencies, dispatch persistence, E2E, policy, and queue: 41 passed;
+  - runtime binding, reservation, fencing, launch, environment boundary, finished exit, unknown status, and lineage: 41 passed.
+- The isolated Phase 2B restart/reconciliation acceptance file was run separately: **2/2 passed**.
+- Combined post-remediation M2-D evidence under Python 3.14.9: **124 passed, 0 failed, 0 skipped**. No assertion failures or remaining test-owned Gateway processes were observed at completion.
+- Static verification: Ruff lint passed for all 17 selected test files; Ruff format check passed for the newly preserved Phase 2B acceptance test; Python 3.14.9 AST parsing passed for all 17 files; `uv lock --check --offline` and `git diff --check` passed.
+- A broader Ruff format check reported seven unchanged pre-existing Gateway test files that would be reformatted. Those files have no diff from the previously tested M2-D commit; no formatting-only changes were introduced during acceptance.
+- Runtime-parity interpretation: the test interpreter and Hermes runtime dependency set match Python 3.14.9/PM. Test-runner tools were borrowed from the development venv; this is not a claim that pytest is installed in the production runtime.
+- This closes the Python interpreter/runtime-package parity regression gate for the selected M2-D scope. It does not replace formal task-owner reporting, production approval, or deployment acceptance. Automatic retry/replay remains disabled.

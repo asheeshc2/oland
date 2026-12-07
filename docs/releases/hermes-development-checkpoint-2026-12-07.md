@@ -87,3 +87,8 @@ The two `.before` files are historical source snapshots and are not release sour
 ## Release interpretation
 
 This checkpoint records substantial verified development progress and a successful database-copy/rollback rehearsal. It does **not** declare Hermes production-ready. Automatic retry/replay remains disabled. Production dispatch, live database migration and service restart remain separate approval gates.
+
+
+## Addendum — Python 3.14.9 M2-D parity acceptance
+
+The post-remediation M2-D regression was subsequently rerun under Python 3.14.9: **122 selected M2-D regression tests plus 2 isolated Phase 2B restart/reconciliation tests passed (124 total)**. The test interpreter and PM-managed runtime package set matched the active Hermes runtime; only pytest tooling was borrowed from the repository development environment. See `docs/architecture/module-2d-dispatch-contract.md`, section 33, and `docs/releases/hermes-release-candidate-review-2026-12-07.md` for the detailed environment controls, static checks, semantic review, and production-readiness gates.
