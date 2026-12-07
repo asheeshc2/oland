@@ -31,6 +31,13 @@ from .contracts import (
     derive_user_status,
 )
 from .projection import NativeObservation, project_execution_state
+from .retry_policy import (
+    RetryAssessment,
+    RetryFailureClass,
+    RetryRecommendation,
+    RetryRecommendationState,
+    recommend_retry,
+)
 from .gateway_dispatch import (
     DispatchConflict,
     DispatchReceipt,
@@ -68,6 +75,10 @@ __all__ = [
     "PrivacyClass",
     "ReconciliationRequired",
     "ResolvedExecutionInput",
+    "RetryAssessment",
+    "RetryFailureClass",
+    "RetryRecommendation",
+    "RetryRecommendationState",
     "RiskClass",
     "TaskContract",
     "TaskDependency",
@@ -81,4 +92,5 @@ __all__ = [
     "decide_idempotency",
     "derive_user_status",
     "project_execution_state",
+    "recommend_retry",
 ]

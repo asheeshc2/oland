@@ -1,6 +1,6 @@
 # Hermes Module 2 — Task Orchestration & Execution Control
 
-**Status:** M2-A, M2-B and M2-C implementation complete; M2-D Phase 2A/2B code implemented, controlled acceptance pending; M2-E not started.
+**Status:** M2-A through M2-D development scope closed; M2-E recommendation-only retry policy started; cancellation handshake and persistence integration pending.
 **Depends on:** Module 1 Runtime Integration (contract v1, profile-local SQLite ledger).\\
 **Scope:** Plan, order, authorize, dispatch, observe, and safely settle task work.\\
 **Non-goal:** Replacing Hermes Gateway admissions, turns, managed workers, delegation, provider routing, or their native execution ledgers.
@@ -633,3 +633,14 @@ The earlier non-canonical single-process test results are superseded by this fin
 - No external Kanban/task-management system was updated by this repository documentation change; do not represent its card as closed unless separately verified.
 - Production readiness remains **BLOCKED / NO-GO** pending a separate operational readiness review and explicit rollout approval. No production dispatch, live DB migration, service restart, or production configuration change is authorized here.
 - Automatic retry/replay remains disabled; Gateway dispatch remains fail-closed by default.
+
+
+## 35. M2-E Phase 1 — recommendation-only retry policy start (2026-12-07)
+
+- M2-E begins with a side-effect-free retry assessment API in `agent/orchestration/retry_policy.py`. It accepts explicit failure classification, native-start evidence, retry-safety declaration, attempt bounds, and deadline. It does not infer native state or inspect provider/model names.
+- `outcome_unknown` is always blocked before any other retry consideration. Missing native-start evidence and contradictory failure evidence require operator review. Permanent failures and cancellations are not retryable through this policy.
+- A pre-dispatch refusal or transient-not-started failure can produce a recommendation only when native evidence explicitly proves execution did not start. An execution failure can be recommended only when the operation is explicitly declared retry-safe. Attempt limits and deadlines are enforced.
+- Every positive result requires explicit operator approval and has `dispatch_authorized=false`. The policy has no persistence, queue mutation, Gateway call, scheduler loop, or automatic retry side effect.
+- Focused unit tests are added in `tests/agent/orchestration/test_retry_policy.py`; acceptance is pending execution and static checks.
+- Cancellation handshake remains the next M2-E increment. It must record a cancellation request, invoke only the existing native owner cancellation API, and mark cancelled only after authoritative native confirmation. Ambiguous cancellation remains reconciliation-required/unknown.
+- No SQLite schema change, live database access, service restart, runtime configuration change, production dispatch, or automatic retry enablement is part of this phase start.
