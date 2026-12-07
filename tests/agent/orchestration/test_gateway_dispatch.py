@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ from gateway.session_orchestration_dispatch import GatewayOrchestrationScheduler
 from agent.orchestration.gateway_dispatch import (
     DispatchConflict,
     ExistingAdmissionInput,
+    ReconciliationRequired,
     GatewayAdmissionReceipt,
     GatewayManagedWorkerAdapter,
     GatewayWorkerBinding,
@@ -26,6 +28,7 @@ from agent.orchestration.contracts import (
     NativeTaskRef,
     SchedulerClaim,
     TaskContract,
+    WorkerProfileState,
 )
 from persistence.authority.vocabulary import admission_fingerprint
 
@@ -119,6 +122,12 @@ class _Repo:
         self.intent = None
         self.reconciled = []
         self.refs = []
+        self.profile_versions = [
+            SimpleNamespace(
+                version=1,
+                profile=SimpleNamespace(state=WorkerProfileState.ENABLED),
+            )
+        ]
 
     def get_claim(self, claim_id):
         return self.claim if claim_id == self.claim.claim_id else None
@@ -143,6 +152,9 @@ class _Repo:
 
     def get_worker_profile_version(self, profile_id, version):
         return object() if (profile_id, version) == ("worker-1", 1) else None
+
+    def worker_profile_versions(self, profile_id):
+        return tuple(self.profile_versions) if profile_id == "worker-1" else ()
 
     def record_dispatch_intent(self, claim_id, scheduler_epoch, request_id, *, at):
         self.intent = (claim_id, scheduler_epoch, request_id, at)
@@ -291,6 +303,7 @@ async def test_gateway_runtime_dispatcher_uses_profile_repository_and_existing_c
         enabled=True,
         input_resolver=_InputResolver(),
         lookup=lookup,
+        dispatch_enabled=True,
     )
     receipt = await scheduler.dispatch_claim(
         claim_id="claim-1", scheduler_epoch="epoch-1", at=NOW + 1
@@ -317,6 +330,7 @@ async def test_gateway_runtime_dispatch_next_claims_only_native_input_tasks():
         enabled=True,
         input_resolver=_InputResolver(),
         lookup=lookup,
+        dispatch_enabled=True,
     )
     receipt = await scheduler.dispatch_next(
         scheduler_epoch="epoch-1", lease_seconds=30, at=NOW + 1
@@ -511,3 +525,153 @@ async def test_submit_timeout_with_inconclusive_relookup_requires_reconciliation
     assert repo.reconciled == [
         ("claim-1", "epoch-1", "gateway_submit_unknown", NOW + 1)
     ]
+
+
+@pytest.mark.asyncio
+async def test_disabled_current_profile_fences_claim_before_gateway_submit():
+    authority = _Authority()
+    repo = _Repo(_task(), _claim())
+    repo.profile_versions = [
+        SimpleNamespace(
+            version=1, profile=SimpleNamespace(state=WorkerProfileState.ENABLED)
+        ),
+        SimpleNamespace(
+            version=2, profile=SimpleNamespace(state=WorkerProfileState.DISABLED)
+        ),
+    ]
+    authority.persistence.orchestration = repo
+
+    async def lookup(**_kwargs):
+        return "not_found_final"
+
+    scheduler = GatewayOrchestrationScheduler(
+        authority,
+        worker_profile_id="worker-1",
+        enabled=True,
+        input_resolver=_InputResolver(),
+        lookup=lookup,
+        dispatch_enabled=True,
+    )
+
+    with pytest.raises(ReconciliationRequired, match="current version"):
+        await scheduler.dispatch_claim(
+            claim_id="claim-1", scheduler_epoch="epoch-1", at=NOW + 1
+        )
+
+    assert authority.submissions == []
+    assert repo.reconciled[-1][2] == "worker_profile_disabled_before_submit"
+
+
+@pytest.mark.asyncio
+async def test_emergency_disable_during_lookup_fences_not_yet_submitted_claim():
+    authority = _Authority()
+    repo = _Repo(_task(), _claim())
+    authority.persistence.orchestration = repo
+    lookup_started = asyncio.Event()
+    release_lookup = asyncio.Event()
+
+    async def lookup(**_kwargs):
+        lookup_started.set()
+        await release_lookup.wait()
+        return "not_found_final"
+
+    scheduler = GatewayOrchestrationScheduler(
+        authority,
+        worker_profile_id="worker-1",
+        enabled=True,
+        input_resolver=_InputResolver(),
+        lookup=lookup,
+        dispatch_enabled=True,
+    )
+    dispatch = asyncio.create_task(
+        scheduler.dispatch_claim(
+            claim_id="claim-1", scheduler_epoch="epoch-1", at=NOW + 1
+        )
+    )
+    await lookup_started.wait()
+    await scheduler.disable_dispatch()
+    release_lookup.set()
+
+    with pytest.raises(ReconciliationRequired, match="emergency-disabled"):
+        await dispatch
+
+    assert authority.submissions == []
+    assert repo.reconciled[-1][2] == "m2d_dispatch_disabled_before_submit"
+    with pytest.raises(PermissionError, match="emergency stop"):
+        await scheduler.dispatch_claim(
+            claim_id="claim-1", scheduler_epoch="epoch-1", at=NOW + 2
+        )
+
+
+@pytest.mark.asyncio
+async def test_emergency_disable_waits_for_submit_boundary_then_blocks_future_submits():
+    authority = _Authority()
+    repo = _Repo(_task(), _claim())
+    authority.persistence.orchestration = repo
+    submit_started = asyncio.Event()
+    release_submit = asyncio.Event()
+    original_submit = authority.submit
+
+    async def blocked_submit(actor, request):
+        submit_started.set()
+        await release_submit.wait()
+        return await original_submit(actor, request)
+
+    authority.submit = blocked_submit
+
+    async def lookup(**_kwargs):
+        return "not_found_final"
+
+    scheduler = GatewayOrchestrationScheduler(
+        authority,
+        worker_profile_id="worker-1",
+        enabled=True,
+        input_resolver=_InputResolver(),
+        lookup=lookup,
+        dispatch_enabled=True,
+    )
+    dispatch = asyncio.create_task(
+        scheduler.dispatch_claim(
+            claim_id="claim-1", scheduler_epoch="epoch-1", at=NOW + 1
+        )
+    )
+    await submit_started.wait()
+    disable = asyncio.create_task(scheduler.disable_dispatch())
+    await asyncio.sleep(0)
+    assert not disable.done()
+    release_submit.set()
+
+    receipt = await dispatch
+    await disable
+    assert receipt.disposition == "accepted"
+    assert len(authority.submissions) == 1
+    with pytest.raises(PermissionError, match="emergency stop"):
+        await scheduler.dispatch_claim(
+            claim_id="claim-1", scheduler_epoch="epoch-1", at=NOW + 2
+        )
+
+
+@pytest.mark.asyncio
+async def test_dispatch_cannot_be_reenabled_when_startup_kill_switch_is_off():
+    authority = _Authority()
+    repo = _Repo(_task(), _claim())
+    authority.persistence.orchestration = repo
+    scheduler = GatewayOrchestrationScheduler(
+        authority,
+        worker_profile_id="worker-1",
+        enabled=True,
+        dispatch_enabled=False,
+        input_resolver=_InputResolver(),
+        lookup=lambda **_kwargs: "not_found_final",
+    )
+
+    with pytest.raises(
+        PermissionError, match="not enabled by HERMES_M2D_DISPATCH_ENABLED"
+    ):
+        await scheduler.enable_dispatch()
+    with pytest.raises(PermissionError, match="emergency stop"):
+        await scheduler.dispatch_next(scheduler_epoch="epoch-1", at=NOW + 1)
+
+    assert repo.claim is not None
+    assert getattr(repo, "claim_filter", None) is None
+    assert authority.submissions == []

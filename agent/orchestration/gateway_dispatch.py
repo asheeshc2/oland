@@ -7,6 +7,7 @@ never creates an actor, session, worker, or scheduler claim.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Literal, Protocol
@@ -16,7 +17,13 @@ from gateway.session_contract import SessionRef, Submission
 from persistence.authority.vocabulary import admission_fingerprint
 from persistence.core.errors import AuthorityRefusal
 
-from .contracts import NativeOwnerType, NativeTaskRef, SchedulerClaim, TaskContract
+from .contracts import (
+    NativeOwnerType,
+    NativeTaskRef,
+    SchedulerClaim,
+    TaskContract,
+    WorkerProfileState,
+)
 
 
 class ReconciliationRequired(RuntimeError):
@@ -25,6 +32,52 @@ class ReconciliationRequired(RuntimeError):
 
 class DispatchConflict(RuntimeError):
     """The stable request identity was reused with a different canonical payload."""
+
+
+class DispatchDisabled(PermissionError):
+    """The M2-D emergency dispatch gate is closed."""
+
+
+class WorkerProfileDisabled(PermissionError):
+    """The latest immutable worker-profile version is disabled."""
+
+
+class DispatchGate:
+    """Serialize the final submit boundary with emergency disable operations."""
+
+    def __init__(self, *, enabled: bool) -> None:
+        if type(enabled) is not bool:
+            raise ValueError("dispatch gate enabled state must be a boolean")
+        self._startup_enabled = enabled
+        self._enabled = enabled
+        self._lock = asyncio.Lock()
+
+    async def ensure_enabled(self) -> None:
+        async with self._lock:
+            if not self._enabled:
+                raise DispatchDisabled("M2-D dispatch emergency stop is active")
+
+    async def submit(self, submitter):
+        """Hold the gate through Gateway submit so disable fences later submissions."""
+        async with self._lock:
+            if not self._enabled:
+                raise DispatchDisabled("M2-D dispatch emergency stop is active")
+            return await submitter()
+
+    async def disable(self) -> None:
+        """Close immediately, then wait for any already-entered submit to settle."""
+        self._enabled = False
+        async with self._lock:
+            pass
+
+    async def enable(self) -> None:
+        """Re-open only when the process was explicitly enabled at startup."""
+        async with self._lock:
+            if not self._startup_enabled:
+                raise DispatchDisabled(
+                    "M2-D dispatch was not enabled by HERMES_M2D_DISPATCH_ENABLED at startup"
+                )
+            self._enabled = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,6 +312,7 @@ class GatewayManagedWorkerAdapter:
         input_resolver: ExecutionInputResolver,
         lookup: Lookup | None = None,
         principal_resolver: TrustedPrincipalResolver | None = None,
+        dispatch_gate: DispatchGate | None = None,
     ):
         self.repository = repository
         self.authority = authority
@@ -266,10 +320,12 @@ class GatewayManagedWorkerAdapter:
         self.input_resolver = input_resolver
         self.lookup = lookup
         self.principal_resolver = principal_resolver or TrustedPrincipalResolver()
+        self.dispatch_gate = dispatch_gate or DispatchGate(enabled=True)
 
     async def dispatch_claim(
         self, *, claim_id: str, scheduler_epoch: str, at: float
     ) -> DispatchReceipt:
+        await self.dispatch_gate.ensure_enabled()
         claim = self.repository.get_claim(claim_id)
         if claim is None:
             raise ValueError("scheduler claim not found")
@@ -350,12 +406,35 @@ class GatewayManagedWorkerAdapter:
             self._attach_native_ref(task, existing, claim, authority, at)
             return self._receipt(claim, request_id, existing, "already_accepted")
 
-        try:
-            native = await authority.submit(
+        async def submit_if_current_profile_enabled():
+            # This read is deliberately inside the serialized submit gate: if an earlier
+            # submit is still settling, profile disablement is observed after that wait.
+            if not self._latest_worker_profile_enabled(claim.worker_profile_id):
+                raise WorkerProfileDisabled(
+                    "worker profile is disabled at the current version"
+                )
+            return await authority.submit(
                 actor,
                 Submission(request_id, ref, {"text": resolved.text}, "queue"),
             )
+
+        try:
+            native = await self.dispatch_gate.submit(submit_if_current_profile_enabled)
             receipt = self._from_native(native, resolved, authority)
+        except WorkerProfileDisabled as exc:
+            self._reconcile(
+                claim, scheduler_epoch, "worker_profile_disabled_before_submit", at=at
+            )
+            raise ReconciliationRequired(
+                "worker profile is disabled at the current version; dispatch requires reconciliation"
+            ) from exc
+        except DispatchDisabled as exc:
+            self._reconcile(
+                claim, scheduler_epoch, "m2d_dispatch_disabled_before_submit", at=at
+            )
+            raise ReconciliationRequired(
+                "M2-D dispatch was emergency-disabled before Gateway submit"
+            ) from exc
         except DispatchConflict:
             raise
         except AuthorityRefusal:
@@ -371,6 +450,12 @@ class GatewayManagedWorkerAdapter:
 
         self._attach_native_ref(task, receipt, claim, authority, at)
         return self._receipt(claim, request_id, receipt, "accepted")
+
+    def _latest_worker_profile_enabled(self, profile_id: str) -> bool:
+        versions = self.repository.worker_profile_versions(profile_id)
+        return bool(
+            versions and versions[-1].profile.state is WorkerProfileState.ENABLED
+        )
 
     async def _lookup(self, authority, task, resolved, request_id):
         if self.lookup is not None:

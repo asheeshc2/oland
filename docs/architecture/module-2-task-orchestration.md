@@ -599,3 +599,13 @@ The earlier non-canonical single-process test results are superseded by this fin
 - Dependency evidence: `uv lock --check --offline` passed. The lock-aware incompatibility check returned no unexpected incompatibilities; the apparent Pillow 13.0.0 vs browser-harness 12.3.0 mismatch is an intentional `uv.lock` override.
 - Repository state: only the one-line test correction was applied; `git diff --check` passed. No commit/push. Existing unrelated untracked artifacts were preserved.
 - Phase 2C-B isolated regression evidence: **PASS with the interpreter-environment caveat**. This does not authorize or imply production acceptance. Production dispatch, live database access/migration, scheduler activity, configuration change, and service restart remain separate approval gates. Automatic retry/replay remains disabled.
+
+
+## 31. M2-D Phase 2C — emergency-stop remediation (2026-12-07)
+
+- Added latest worker-profile version validation at runtime binding and immediately inside the serialized Gateway submit boundary. Historical version 1 no longer controls current enablement.
+- Added independent fail-closed startup opt-in `HERMES_M2D_DISPATCH_ENABLED` (default false), plus an in-process async dispatch gate with emergency `disable_dispatch()` semantics. Disable closes the gate immediately and waits only for a submit already across the boundary; queued/future submits are refused.
+- A claim with a durable dispatch intent that is stopped before Gateway submit is fenced for reconciliation, not released for retry. Existing accepted admissions may still be correlated; unknown outcomes remain reconciliation-only. Automatic retry/replay stays disabled.
+- Targeted runtime-binding and dispatch tests: **23 passed**; Ruff lint and formatting passed. Runtime used for this targeted run was the repository `.venv` Python 3.14.7.
+- Broader post-remediation regression attempts did not complete: the pre-existing untracked isolated acceptance test launched a test-owned `gateway.run` child and stalled; that test runner and child were stopped. Two further extended regression attempts (persistence-inclusive and managed-worker focused) also stalled and were stopped. Neither interrupted attempt is counted as a pass/failure. Full post-remediation M2-D regression remains pending.
+- No production DB, Gateway, scheduler, service, schema, or live environment was modified. No commit/push of this remediation yet. Production readiness remains **BLOCKED** pending full regression, database-copy rehearsal, rollback rehearsal, and separate approval.

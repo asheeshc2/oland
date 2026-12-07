@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import logging
+import os
 from pathlib import Path
 import threading
 import uuid
@@ -86,12 +87,19 @@ def _bind_profile_orchestration_dispatcher(authority, *, profile_name):
     from agent.orchestration.contracts import WorkerProfileState
 
     worker_profile_id = "m2d-gateway-managed"
-    profile_version = repository.get_worker_profile_version(worker_profile_id, 1)
+    profile_versions = repository.worker_profile_versions(worker_profile_id)
+    current_profile = profile_versions[-1] if profile_versions else None
     if (
-        profile_version is None
-        or profile_version.profile.state is not WorkerProfileState.ENABLED
+        current_profile is None
+        or current_profile.profile.state is not WorkerProfileState.ENABLED
     ):
         return None
+
+    # Dispatch remains fail-closed after process restart unless the operator explicitly
+    # enables this M2-D runtime boundary in the process environment.
+    dispatch_enabled = os.environ.get("HERMES_M2D_DISPATCH_ENABLED", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
 
     from gateway.session_orchestration_dispatch import GatewayOrchestrationScheduler
 
@@ -99,13 +107,15 @@ def _bind_profile_orchestration_dispatcher(authority, *, profile_name):
         authority,
         worker_profile_id=worker_profile_id,
         enabled=True,
+        dispatch_enabled=dispatch_enabled,
     )
     authority.orchestration_dispatcher = dispatcher
     logger.info(
-        "M2-D Gateway dispatcher bound for profile %s with worker profile %s v%d; automatic dispatch remains off",
+        "M2-D Gateway dispatcher bound for profile %s with current worker profile %s v%d; dispatch_enabled=%s; automatic dispatch remains off",
         profile_name,
         worker_profile_id,
-        profile_version.version,
+        current_profile.version,
+        dispatch_enabled,
     )
     return dispatcher
 

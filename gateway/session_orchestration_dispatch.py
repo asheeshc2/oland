@@ -14,6 +14,7 @@ from agent.orchestration.gateway_dispatch import (
     GatewayManagedWorkerAdapter,
     GatewayWorkerBinding,
     NativeAdmissionInputResolver,
+    DispatchGate,
 )
 from gateway.session_authorities import authority_for_profile_id
 from gateway.session_persistence import authority_persistence
@@ -30,6 +31,7 @@ class GatewayOrchestrationScheduler:
         enabled: bool = False,
         input_resolver=None,
         lookup=None,
+        dispatch_enabled: bool = False,
     ) -> None:
         if enabled is not True:
             raise PermissionError("Gateway orchestration dispatch is not enabled")
@@ -53,6 +55,9 @@ class GatewayOrchestrationScheduler:
         self.authority = authority
         self.repository = repository
         self.worker_profile_id = worker_profile_id
+        if type(dispatch_enabled) is not bool:
+            raise ValueError("dispatch_enabled must be a boolean")
+        self.dispatch_gate = DispatchGate(enabled=dispatch_enabled)
         self.adapter = GatewayManagedWorkerAdapter(
             repository=repository,
             authority=authority,
@@ -65,7 +70,16 @@ class GatewayOrchestrationScheduler:
             input_resolver=input_resolver
             or NativeAdmissionInputResolver(repository, authority),
             lookup=lookup,
+            dispatch_gate=self.dispatch_gate,
         )
+
+    async def disable_dispatch(self) -> None:
+        """Emergency-stop dispatch and fence all not-yet-submitted claims."""
+        await self.dispatch_gate.disable()
+
+    async def enable_dispatch(self) -> None:
+        """Re-enable only if the process was explicitly enabled at startup."""
+        await self.dispatch_gate.enable()
 
     async def dispatch_claim(
         self, *, claim_id: str, scheduler_epoch: str, at: float | None = None
@@ -90,6 +104,7 @@ class GatewayOrchestrationScheduler:
         Gateway request was attempted. After an intent exists, the claim is fenced
         for reconciliation and is never automatically replayed.
         """
+        await self.dispatch_gate.ensure_enabled()
         now = time.time() if at is None else at
         claim = self.repository.claim_next(
             self.worker_profile_id,
