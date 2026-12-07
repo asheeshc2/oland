@@ -609,3 +609,13 @@ The earlier non-canonical single-process test results are superseded by this fin
 - Targeted runtime-binding and dispatch tests: **23 passed**; Ruff lint and formatting passed. Runtime used for this targeted run was the repository `.venv` Python 3.14.7.
 - Broader post-remediation regression attempts did not complete: the pre-existing untracked isolated acceptance test launched a test-owned `gateway.run` child and stalled; that test runner and child were stopped. Two further extended regression attempts (persistence-inclusive and managed-worker focused) also stalled and were stopped. Neither interrupted attempt is counted as a pass/failure. Full post-remediation M2-D regression remains pending.
 - No production DB, Gateway, scheduler, service, schema, or live environment was modified. No commit/push of this remediation yet. Production readiness remains **BLOCKED** pending full regression, database-copy rehearsal, rollback rehearsal, and separate approval.
+
+
+## 32. M2-D post-remediation controlled regression acceptance (2026-12-07)
+
+- Tested the pushed emergency-stop commit `868b6171e8277f247c5f8843a82bfb1b9a649589` in a detached worktree with isolated HOME/HERMES/XDG/TMP state. No production DB, Gateway, scheduler, service, or live profile was used.
+- **122/122 selected M2-D regression tests passed** across agent dispatch/contracts, Gateway binding and managed-worker lifecycle/fencing, and SQLite orchestration/persistence/policy/queue/restart. Four long-running lineage cases were isolated individually after a combined run reached its time bound; all four passed.
+- The pre-existing untracked Phase 2B isolated acceptance test was excluded from the normal batch, copied byte-for-byte into the detached worktree, and run separately: **2/2 passed** (terminal settlement survives reopen; ambiguous submit remains reconciliation-only after restart). Temporary copy removed; original file untouched.
+- Total controlled evidence: **124 tests passed**. No assertion failures; test-owned processes were absent at final process check. Combined runs were avoided after managed-worker subprocess batches stalled, so tests were run per module/case with bounded timeouts.
+- Python 3.14.7 development venv was used, not the PM-selected Python 3.14.9 runtime. Ruff lint/format, Python compilation, and `git diff --check` passed.
+- This does not authorize production deployment. Runtime parity, verified DB-copy rehearsal, rollback rehearsal, and separate production approval remain outstanding. Automatic retry/replay remains disabled.
