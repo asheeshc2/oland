@@ -646,6 +646,36 @@ retirement removes the canonical admission payload and its recoverable owner.
 The replay ledger and canonical admission are separate database transactions;
 this recovery control does not promise global exactly-once execution.
 
+### POST /api/orchestration/tasks/{task_id}/cancel
+
+Request cancellation of one M2-E orchestration task. This control is available only
+through the frontendbackend Gateway profile and requires that profile's
+API_SERVER_KEY bearer token. The body must contain exactly one stable request_id
+(1–128 characters):
+
+~~~json
+{"request_id": "cancel-<client-generated-id>"}
+~~~
+
+A 200 response means native Gateway evidence confirmed cancellation or the task
+was already terminal. A 202 response means the native turn is still running or
+its outcome requires reconciliation; it does not mean cancellation was confirmed.
+A 409 response means the request was refused. The response includes state,
+execution_state, and a machine-readable reason_code.
+
+### POST /api/orchestration/tasks/{task_id}/cancel/reconcile
+
+Read the native receipt for the same task_id and request_id after a 202 response.
+This endpoint never sends another interrupt. It uses the same profile-scoped API
+key and accepts the same exact one-field JSON body. It returns 200 only when
+native evidence confirms a terminal outcome; pending or unknown outcomes remain
+202, and refusals remain 409.
+
+Both endpoints are bound to the served frontendbackend profile. They do not
+accept a caller-supplied session ID, admission ID, principal, or profile override;
+the Gateway resolves the task's unique dispatch admission and enforces the local
+host-owner identity before touching the native session.
+
 ### POST /v1/runs/\{run_id\}/stop
 
 Interrupt a running agent turn. The endpoint returns immediately with `{"status": "stopping"}` while Hermes asks the active agent to stop at the next safe interruption point.
