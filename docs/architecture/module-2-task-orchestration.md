@@ -619,3 +619,17 @@ The earlier non-canonical single-process test results are superseded by this fin
 - Total controlled evidence: **124 tests passed**. No assertion failures; test-owned processes were absent at final process check. Combined runs were avoided after managed-worker subprocess batches stalled, so tests were run per module/case with bounded timeouts.
 - Python 3.14.7 development venv was used, not the PM-selected Python 3.14.9 runtime. Ruff lint/format, Python compilation, and `git diff --check` passed.
 - This does not authorize production deployment. Runtime parity, verified DB-copy rehearsal, rollback rehearsal, and separate production approval remain outstanding. Automatic retry/replay remains disabled.
+
+
+## 34. M2-D final development closure disposition — 2026-12-07
+
+**Supersedes earlier pending-acceptance statements for the M2-D scope covered by the final closure report.** Historical records above remain unchanged as evidence of the state at the time they were written.
+
+- Project owner explicitly approved the independent Phase 2B acceptance review as the formal substitute for the unavailable worker-authored final report. This waives the missing deliverable administratively; it does not claim that a worker report exists or erase interrupted runs #10 and #13.
+- Phase 2B semantic/security review: **PASS**. Focused restart/reconciliation acceptance: **2/2 passed**.
+- Post-remediation CPython 3.14.9 M2-D regression evidence: **122 selected regression tests plus 2 separately isolated Phase 2B tests; 124 passed, 0 failed, 0 skipped**. Runtime/test-tooling qualifications remain as recorded in section 33 and the RC review.
+- Database-copy/open and independent rollback-copy rehearsals: **PASS** on disposable copies only; live database unchanged.
+- M2-D development acceptance for the documented scope is **CLOSED**. See `docs/releases/m2d-final-closure-2026-12-07.md`.
+- No external Kanban/task-management system was updated by this repository documentation change; do not represent its card as closed unless separately verified.
+- Production readiness remains **BLOCKED / NO-GO** pending a separate operational readiness review and explicit rollout approval. No production dispatch, live DB migration, service restart, or production configuration change is authorized here.
+- Automatic retry/replay remains disabled; Gateway dispatch remains fail-closed by default.
